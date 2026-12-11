@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/vibemata-core", "apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+# Keep debug info out of the dev binary (in side files); debuggers still find it.
+[profile.dev]
+split-debuginfo = "unpacked"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[workspace.lints.rust]
+# ADR-0001: no unsafe Rust outside dedicated, reviewed FFI crates.
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

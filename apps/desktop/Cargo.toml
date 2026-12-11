@@ -1,0 +1,16 @@
+[package]
+name = "vibemata-desktop"
+description = "Vibemata Notes for the Linux desktop (GTK 4 / libadwaita)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+adw = { version = "0.9.2", package = "libadwaita", features = ["v1_5"] }
+async-channel = "2.5.0"
+gtk = { version = "0.11", package = "gtk4", features = ["v4_10"] }
+vibemata-core = { path = "../../crates/vibemata-core" }
+
+[lints]
+workspace = true
