@@ -12,6 +12,7 @@ Status: **Draft**. This document is the public specification required by Require
 - **Notes** are files with the extension `.md` (case-insensitive) and contain UTF-8 text.
   - A byte-order mark and line endings are preserved as found.
   - Non-UTF-8 files are reported, never converted.
+  - Syntax: CommonMark, plus tables, task lists, strikethrough, footnotes, `$…$`/`$$…$$` math, wiki-links and embeds (§5) and front matter (§3) (ADR-0007).
 - **Attachments** are all other non-hidden files. They are referenced by relative links.
 - **Hidden entries** (names starting with `.`) are ignored, including other apps' folders. Symbolic links are not followed (ADR-0003).
 - **Syncthing conflict copies** (`<name>.sync-conflict-<date>-<time>-<device>.md`) are shown as conflicts of the original note, with a resolution flow. They are not treated as independent notes by search or link resolution. *(Not implemented yet.)*

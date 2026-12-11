@@ -21,5 +21,5 @@ Requires Rust 1.92 or newer, GTK 4.10 or newer, libadwaita 1.5 or newer, and `pk
 
 ```
 cargo test -p vibemata-core
-cargo run -p vibemata-desktop
+cargo run -p vibemata-notes-desktop
 ```

@@ -1,15 +1,18 @@
 //! Vibemata Notes desktop app (GTK 4 / libadwaita).
 //!
-//! Open a vault folder, list its notes, edit Markdown source and save safely.
+//! Open a vault folder, list its notes, edit Markdown source with syntax
+//! highlighting (ADR-0007) and save safely.
 //! External changes are picked up through the core's vault watcher: clean notes
 //! reload silently, and notes with unsaved edits enter a conflict state that the
 //! user resolves explicitly (ADR-0006). All vault access goes through the core.
 
 mod conflict;
+mod highlight;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -17,12 +20,15 @@ use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultE
 use vibemata_core::watch::VaultWatcher;
 
 use crate::conflict::Resolution;
+use crate::highlight::Highlighter;
 
 const APP_ID: &str = "org.vibemata.Notes";
 /// Label for copies made while resolving conflicts: `Note (conflicted copy).md`.
 const CONFLICT_COPY_LABEL: &str = "conflicted copy";
 /// Label used when a restored note's original name has been taken meanwhile.
 const RESTORED_COPY_LABEL: &str = "restored";
+/// Pause in typing before the highlighting is brought up to date.
+const HIGHLIGHT_DELAY: Duration = Duration::from_millis(80);
 
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -68,6 +74,9 @@ struct Ui {
     editor: gtk::TextView,
     editor_scroll: gtk::ScrolledWindow,
     buffer: gtk::TextBuffer,
+    highlighter: Highlighter,
+    /// A highlighting update is scheduled.
+    highlight_pending: Cell<bool>,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
     save_action: gio::SimpleAction,
@@ -94,7 +103,6 @@ fn build_window(app: &adw::Application) {
     let editor = gtk::TextView::builder()
         .buffer(&buffer)
         .wrap_mode(gtk::WrapMode::WordChar)
-        .monospace(true)
         .left_margin(24)
         .right_margin(24)
         .top_margin(16)
@@ -158,12 +166,17 @@ fn build_window(app: &adw::Application) {
     let restore_action = gio::SimpleAction::new("restore-note", None);
     window.add_action(&restore_action);
 
+    let style_manager = adw::StyleManager::default();
+    let highlighter = Highlighter::new(&buffer, style_manager.is_dark());
+
     let ui = Rc::new(Ui {
         window: window.clone(),
         note_list: note_list.clone(),
         editor,
         editor_scroll,
         buffer: buffer.clone(),
+        highlighter,
+        highlight_pending: Cell::new(false),
         banner: banner.clone(),
         toasts,
         save_action: save_action.clone(),
@@ -182,7 +195,14 @@ fn build_window(app: &adw::Application) {
     });
     buffer.connect_changed({
         let ui = Rc::clone(&ui);
-        move |_| ui.mark_dirty()
+        move |_| {
+            ui.mark_dirty();
+            ui.schedule_highlight();
+        }
+    });
+    style_manager.connect_dark_notify({
+        let ui = Rc::clone(&ui);
+        move |manager| ui.highlighter.set_dark(manager.is_dark())
     });
     note_list.connect_row_selected({
         let ui = Rc::clone(&ui);
@@ -228,6 +248,22 @@ impl Ui {
         self.buffer.set_text(text);
         self.buffer.end_irreversible_action();
         self.state.borrow_mut().loading = false;
+        // Highlight at once, so a newly loaded note never shows unstyled.
+        self.highlighter.apply(&self.buffer);
+    }
+
+    /// Brings the highlighting up to date after a short pause in typing, so a burst
+    /// of keystrokes costs one re-parse.
+    fn schedule_highlight(self: &Rc<Self>) {
+        if self.highlight_pending.get() || self.state.borrow().loading {
+            return;
+        }
+        self.highlight_pending.set(true);
+        let ui = Rc::clone(self);
+        glib::timeout_add_local_once(HIGHLIGHT_DELAY, move || {
+            ui.highlight_pending.set(false);
+            ui.highlighter.apply(&ui.buffer);
+        });
     }
 
     fn mark_dirty(&self) {
