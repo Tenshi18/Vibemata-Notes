@@ -1,7 +1,7 @@
 //! Vibemata Notes desktop app (GTK 4 / libadwaita).
 //!
-//! Open a vault folder, list its notes, edit Markdown source with syntax
-//! highlighting (ADR-0007) and save safely.
+//! Open a vault folder, list its notes, edit Markdown in live preview or source
+//! mode (ADR-0007) and save safely.
 //! External changes are picked up through the core's vault watcher: clean notes
 //! reload silently, and notes with unsaved edits enter a conflict state that the
 //! user resolves explicitly (ADR-0006). All vault access goes through the core.
@@ -27,8 +27,10 @@ const APP_ID: &str = "org.vibemata.Notes";
 const CONFLICT_COPY_LABEL: &str = "conflicted copy";
 /// Label used when a restored note's original name has been taken meanwhile.
 const RESTORED_COPY_LABEL: &str = "restored";
-/// Pause in typing before the highlighting is brought up to date.
-const HIGHLIGHT_DELAY: Duration = Duration::from_millis(80);
+/// Notes longer than this (in characters) are restyled after a pause in typing
+/// instead of before the next frame, so typing stays responsive.
+const LARGE_NOTE_CHARS: i32 = 100_000;
+const LARGE_NOTE_RESTYLE_DELAY: Duration = Duration::from_millis(80);
 
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -75,8 +77,10 @@ struct Ui {
     editor_scroll: gtk::ScrolledWindow,
     buffer: gtk::TextBuffer,
     highlighter: Highlighter,
-    /// A highlighting update is scheduled.
-    highlight_pending: Cell<bool>,
+    /// A styling update is scheduled.
+    restyle_pending: Cell<bool>,
+    /// The scheduled update must re-parse the text, not just follow the cursor.
+    reparse_pending: Cell<bool>,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
     save_action: gio::SimpleAction,
@@ -136,6 +140,11 @@ fn build_window(app: &adw::Application) {
         .icon_name("folder-open-symbolic")
         .tooltip_text("Open Vault")
         .build();
+    let source_button = gtk::ToggleButton::builder()
+        .label("Source")
+        .tooltip_text("Show Markdown Source (Ctrl+E)")
+        .action_name("win.source-mode")
+        .build();
     let save_button = gtk::Button::builder()
         .icon_name("document-save-symbolic")
         .tooltip_text("Save (Ctrl+S)")
@@ -144,6 +153,7 @@ fn build_window(app: &adw::Application) {
     let header = adw::HeaderBar::new();
     header.pack_start(&open_button);
     header.pack_end(&save_button);
+    header.pack_end(&source_button);
 
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&paned));
@@ -163,11 +173,15 @@ fn build_window(app: &adw::Application) {
     save_action.set_enabled(false);
     window.add_action(&save_action);
     app.set_accels_for_action("win.save", &["<Control>s"]);
+    // Off: live preview, which hides Markdown syntax away from the cursor.
+    let source_action = gio::SimpleAction::new_stateful("source-mode", None, &false.to_variant());
+    window.add_action(&source_action);
+    app.set_accels_for_action("win.source-mode", &["<Control>e"]);
     let restore_action = gio::SimpleAction::new("restore-note", None);
     window.add_action(&restore_action);
 
     let style_manager = adw::StyleManager::default();
-    let highlighter = Highlighter::new(&buffer, style_manager.is_dark());
+    let highlighter = Highlighter::new(&buffer, style_manager.is_dark(), true);
 
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -176,7 +190,8 @@ fn build_window(app: &adw::Application) {
         editor_scroll,
         buffer: buffer.clone(),
         highlighter,
-        highlight_pending: Cell::new(false),
+        restyle_pending: Cell::new(false),
+        reparse_pending: Cell::new(false),
         banner: banner.clone(),
         toasts,
         save_action: save_action.clone(),
@@ -197,7 +212,19 @@ fn build_window(app: &adw::Application) {
         let ui = Rc::clone(&ui);
         move |_| {
             ui.mark_dirty();
-            ui.schedule_highlight();
+            ui.schedule_restyle(true);
+        }
+    });
+    buffer.connect_cursor_position_notify({
+        let ui = Rc::clone(&ui);
+        move |_| ui.schedule_restyle(false)
+    });
+    source_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |action, _| {
+            let source = !action.state().and_then(|state| state.get::<bool>()).unwrap_or(false);
+            action.set_state(&source.to_variant());
+            ui.set_source_mode(source);
         }
     });
     style_manager.connect_dark_notify({
@@ -248,22 +275,52 @@ impl Ui {
         self.buffer.set_text(text);
         self.buffer.end_irreversible_action();
         self.state.borrow_mut().loading = false;
-        // Highlight at once, so a newly loaded note never shows unstyled.
+        // Style at once, so a newly loaded note never shows unstyled.
         self.highlighter.apply(&self.buffer);
     }
 
-    /// Brings the highlighting up to date after a short pause in typing, so a burst
-    /// of keystrokes costs one re-parse.
-    fn schedule_highlight(self: &Rc<Self>) {
-        if self.highlight_pending.get() || self.state.borrow().loading {
+    /// Brings the styling up to date after an edit (`reparse`) or a cursor move
+    /// (which shows or hides markup in live preview). Runs before the
+    /// next frame is drawn, so typed text never shows unstyled; all changes made
+    /// in one main-loop iteration share one update.
+    fn schedule_restyle(self: &Rc<Self>, reparse: bool) {
+        if self.state.borrow().loading {
+            return; // `replace_text` styles the new text itself.
+        }
+        if reparse {
+            self.reparse_pending.set(true);
+        }
+        if self.restyle_pending.replace(true) {
             return;
         }
-        self.highlight_pending.set(true);
         let ui = Rc::clone(self);
-        glib::timeout_add_local_once(HIGHLIGHT_DELAY, move || {
-            ui.highlight_pending.set(false);
-            ui.highlighter.apply(&ui.buffer);
-        });
+        let restyle = move || {
+            ui.restyle_pending.set(false);
+            if ui.reparse_pending.replace(false) {
+                ui.highlighter.apply(&ui.buffer);
+            } else {
+                ui.highlighter.update_hidden(&ui.buffer, false);
+            }
+        };
+        if self.buffer.char_count() > LARGE_NOTE_CHARS {
+            glib::timeout_add_local_once(LARGE_NOTE_RESTYLE_DELAY, restyle);
+        } else {
+            // Above redraw and layout priority, so it runs before the frame is drawn.
+            let mut restyle = Some(restyle);
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                if let Some(restyle) = restyle.take() {
+                    restyle();
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    }
+
+    /// Switches between source mode and live preview, keeping the cursor in view.
+    fn set_source_mode(&self, source: bool) {
+        self.highlighter.set_live(&self.buffer, !source);
+        self.editor
+            .scroll_to_mark(&self.buffer.get_insert(), 0.0, false, 0.0, 0.0);
     }
 
     fn mark_dirty(&self) {

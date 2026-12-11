@@ -1,4 +1,4 @@
-# ADR-0007: Markdown parsing in the core, highlighting in the editor
+# ADR-0007: Markdown parsing in the core; live preview and source modes in the editor
 
 - Status: Accepted
 - Date: 2026-12-11
@@ -18,25 +18,50 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
   One function (`markdown::parser_options`) defines these, and every parse uses it.
 - **Highlighting API:** `markdown::highlight(text) -> Vec<Span>`.
   - Each span is a byte range plus a `Style` (heading, strong, link, code, tag, …).
-  - Syntax punctuation (`#`, `**`, `[`, `](url)`, list bullets) is a separate `Markup` style, so the editor can dim it.
+  - Syntax punctuation is a separate `Markup` style, so the editor can dim or hide it. That covers `#`, `**`, `[`, `](url)`, backticks, `$` and `>`.
+  - `Markup` never includes a line break that the rendered text needs. For example, the line break after a heading is not part of it.
+  - List bullets and numbers have their own `ListMarker` style, because they stay visible.
   - Inline `#tags` are found by the core using the vault-format rules. They are not found in code, front matter or HTML.
   - Ranges are UTF-8 byte offsets. Each client converts them to its own text offsets: characters in GTK, UTF-16 on Android.
 - **Desktop editor:** stays a plain `GtkTextView`. Each `Style` maps to a `GtkTextTag`.
   - Colours follow the light/dark style.
   - The body text uses a proportional font. Code, tables, math and front matter use a monospace font.
-- **Updates:** the whole note is re-parsed and its tags replaced:
-  - after 80 ms without typing;
-  - immediately when a note is loaded.
+- **Two editing modes in the same `GtkTextView`.** Ctrl+E or the "Source" button switches between them:
+  - **Live preview** (the default): `Markup` gets an invisible tag. It is shown dimmed, so it can be edited, only while the cursor or selection touches the element it belongs to:
+    - `**` while the cursor is inside the bold text or at its edge;
+    - `#` while the cursor is on the heading;
+    - `>` while the cursor is on that quote line.
+
+    The core reports each markup span's element for this. The text reads as rendered but the file is untouched. Hidden characters are still saved, and copying a selection copies its full source, because a selection reveals every element it touches.
+  - **Source:** all syntax is visible and dimmed.
+
+  Both modes use the same widget and buffer. Switching keeps the cursor, undo history, unsaved edits and scroll position, as Requirements §2 ask.
+- **Updates:**
+  - After every edit, the whole note is re-parsed and its tags replaced. This runs in a high-priority idle callback before GTK lays out and draws the next frame, so typed text never shows unstyled.
+  - Notes over 100,000 characters wait instead for an 80 ms pause in typing.
+  - When the cursor moves, only the markup whose visibility changes is re-tagged.
+  - A loaded note is styled at once.
 
 ## Alternatives considered
 
 - **GtkSourceView's Markdown language definition:** regular-expression based, desktop-only, and it would disagree with the core's parse (for example on tags or nested emphasis).
 - **comrak:** builds a full syntax tree, which is more than highlighting needs. Its source positions are line/column based.
 - **Tree-sitter Markdown:** incremental, but it is a C library with a separate block and inline grammar. It does not support the Obsidian extensions out of the box.
+- **A separate read-only preview widget built from the parse:** it would duplicate layout work, lose the cursor position on every switch, and still not be editable. Live preview gives an editable rendered view with no second widget.
 
 ## Consequences
 
-- Each burst of typing re-parses and re-tags the whole note. That is fast for typical notes. Very large notes may need incremental updates later, limited to the edited blocks.
-- The preview and the future rich editor will build on the same parse and options.
+- Live preview is a step towards the rich editor in Requirements §2 (future), not the whole of it. These parts still show as source:
+  - images (alt text only);
+  - task checkboxes;
+  - table layout;
+  - math rendering;
+  - code-block fences;
+  - front matter (not shown as a properties view).
+
+  Each can later be rendered with child widgets or paintables placed over the source. That never changes the file text.
+- Text shifts slightly when the cursor enters or leaves an element and its markup appears or disappears. This is the same trade-off as Obsidian's Live Preview.
+- Each keystroke re-parses and re-tags the whole note. That is fast for typical notes. Very large notes may need incremental updates later, limited to the edited blocks.
+- A read-only reading mode, if needed, can be live preview with nothing revealed and editing turned off.
 - Moving to GtkSourceView later is still possible: it is a `GtkTextView` subclass and accepts the same tags. That would bring search and replace, and space drawing.
 - `pulldown-cmark`'s wiki-link support decides how `[[…]]` is read. It must be checked against the link-resolution fixtures once those exist (vault format §5).

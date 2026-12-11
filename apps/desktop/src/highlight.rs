@@ -1,8 +1,11 @@
-//! Markdown syntax highlighting for the source editor (ADR-0007).
+//! Markdown styling for the editor (ADR-0007).
 //!
 //! The core parses the text into styled byte ranges; this module maps each style
-//! to a `GtkTextTag` and applies the tags to the buffer.
+//! to a `GtkTextTag` and applies the tags to the buffer. In live preview, syntax
+//! punctuation ([`Style::Markup`]) is made invisible except where the cursor or
+//! selection touches its element, so the text reads as rendered but stays editable.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use gtk::gdk::RGBA;
@@ -13,7 +16,8 @@ use vibemata_core::markdown::{self, Span, Style};
 /// Heading sizes relative to body text, for levels 1 to 6.
 const HEADING_SCALES: [f64; 6] = [1.6, 1.4, 1.25, 1.1, 1.0, 1.0];
 
-/// Text tags for each highlight style. They belong to one buffer's tag table.
+/// Text tags for each style, plus the live-preview state. The tags belong to one
+/// buffer's tag table.
 pub struct Highlighter {
     headings: [gtk::TextTag; 6],
     strong: gtk::TextTag,
@@ -31,7 +35,21 @@ pub struct Highlighter {
     rule: gtk::TextTag,
     task_marker: gtk::TextTag,
     hashtag: gtk::TextTag,
+    list_marker: gtk::TextTag,
     markup: gtk::TextTag,
+    /// Hides markup in live preview. Highest priority.
+    hidden: gtk::TextTag,
+    live: Cell<bool>,
+    /// All markup from the last parse, in character offsets.
+    markup_spans: RefCell<Vec<Markup>>,
+    /// Which entries of `markup_spans` are currently shown; empty after a re-parse.
+    shown: RefCell<Vec<bool>>,
+}
+
+/// A piece of syntax and the element whose contact with the cursor reveals it.
+struct Markup {
+    range: Range<i32>,
+    element: Range<i32>,
 }
 
 /// Colours for light or dark style; all other tag properties do not depend on it.
@@ -77,7 +95,7 @@ fn monospace() -> gtk::TextTag {
 impl Highlighter {
     /// Creates the tags in `buffer`'s tag table. Tags created later take priority,
     /// so markup dimming wins over link colour, and inline code over its paragraph.
-    pub fn new(buffer: &gtk::TextBuffer, dark: bool) -> Self {
+    pub fn new(buffer: &gtk::TextBuffer, dark: bool, live: bool) -> Self {
         let block_quote = gtk::TextTag::builder()
             .left_margin(44)
             .style(pango::Style::Italic)
@@ -99,7 +117,9 @@ impl Highlighter {
         let code = monospace();
         let rule = gtk::TextTag::new(None);
         let task_marker = gtk::TextTag::builder().family("monospace").weight(700).build();
+        let list_marker = gtk::TextTag::new(None);
         let markup = gtk::TextTag::new(None);
+        let hidden = gtk::TextTag::builder().invisible(true).build();
 
         let tag_table = buffer.tag_table();
         for tag in [&block_quote, &table, &code_block, &front_matter, &html]
@@ -116,7 +136,9 @@ impl Highlighter {
                 &code,
                 &rule,
                 &task_marker,
+                &list_marker,
                 &markup,
+                &hidden,
             ])
         {
             tag_table.add(tag);
@@ -139,7 +161,12 @@ impl Highlighter {
             rule,
             task_marker,
             hashtag,
+            list_marker,
             markup,
+            hidden,
+            live: Cell::new(live),
+            markup_spans: RefCell::default(),
+            shown: RefCell::default(),
         };
         highlighter.set_dark(dark);
         highlighter
@@ -148,7 +175,7 @@ impl Highlighter {
     /// Updates the colours for the light or dark style.
     pub fn set_dark(&self, dark: bool) {
         let palette = Palette::new(dark);
-        for tag in [&self.markup, &self.front_matter, &self.html, &self.rule] {
+        for tag in [&self.markup, &self.list_marker, &self.front_matter, &self.html, &self.rule] {
             tag.set_foreground_rgba(Some(&palette.dim));
         }
         for tag in [&self.link, &self.footnote, &self.task_marker] {
@@ -182,6 +209,7 @@ impl Highlighter {
             Style::Rule => &self.rule,
             Style::TaskMarker => &self.task_marker,
             Style::Tag => &self.hashtag,
+            Style::ListMarker => &self.list_marker,
             Style::Markup => &self.markup,
         }
     }
@@ -203,11 +231,56 @@ impl Highlighter {
             &self.rule,
             &self.task_marker,
             &self.hashtag,
+            &self.list_marker,
             &self.markup,
         ])
     }
 
-    /// Re-parses the whole buffer and replaces the highlighting tags.
+    /// Switches between live preview (markup hidden away from the cursor) and source.
+    pub fn set_live(&self, buffer: &gtk::TextBuffer, live: bool) {
+        self.live.set(live);
+        self.update_hidden(buffer, true);
+    }
+
+    /// Hides each piece of markup whose element the cursor or selection does not
+    /// touch, or shows all of it in source mode. Only markup whose visibility
+    /// changed is re-tagged, unless `force` re-tags all of it.
+    pub fn update_hidden(&self, buffer: &gtk::TextBuffer, force: bool) {
+        let live = self.live.get();
+        let (from, to) = selection(buffer);
+        // Neither is borrowed across the GTK calls below.
+        let markup = self.markup_spans.take();
+        let previous = self.shown.take();
+        let shown: Vec<bool> = markup
+            .iter()
+            .map(|m| !live || (m.element.start <= to && m.element.end >= from))
+            .collect();
+        let set_hidden = |m: &Markup, hidden: bool| {
+            let (start, end) = (buffer.iter_at_offset(m.range.start), buffer.iter_at_offset(m.range.end));
+            if hidden {
+                buffer.apply_tag(&self.hidden, &start, &end);
+            } else {
+                buffer.remove_tag(&self.hidden, &start, &end);
+            }
+        };
+        if force || previous.len() != shown.len() {
+            let (start, end) = buffer.bounds();
+            buffer.remove_tag(&self.hidden, &start, &end);
+            for (m, _) in markup.iter().zip(&shown).filter(|(_, shown)| !**shown) {
+                set_hidden(m, true);
+            }
+        } else {
+            for ((m, now), before) in markup.iter().zip(&shown).zip(&previous) {
+                if now != before {
+                    set_hidden(m, !now);
+                }
+            }
+        }
+        self.markup_spans.replace(markup);
+        self.shown.replace(shown);
+    }
+
+    /// Re-parses the whole buffer and replaces all style tags, including hidden markup.
     /// Changes tags only, never text, so it does not emit `changed` or touch undo.
     pub fn apply(&self, buffer: &gtk::TextBuffer) {
         let (start, end) = buffer.bounds();
@@ -216,34 +289,61 @@ impl Highlighter {
         for tag in self.all_tags() {
             buffer.remove_tag(tag, &start, &end);
         }
-        for (range, style) in char_ranges(&text, &spans) {
-            let (Ok(from), Ok(to)) = (i32::try_from(range.start), i32::try_from(range.end)) else {
-                continue;
-            };
-            buffer.apply_tag(self.tag(style), &buffer.iter_at_offset(from), &buffer.iter_at_offset(to));
+        let mut markup = Vec::new();
+        for span in char_spans(&text, &spans) {
+            let style = span.style;
+            buffer.apply_tag(
+                self.tag(style),
+                &buffer.iter_at_offset(span.range.start),
+                &buffer.iter_at_offset(span.range.end),
+            );
+            if style == Style::Markup {
+                markup.push(Markup { range: span.range, element: span.element });
+            }
         }
+        self.markup_spans.replace(markup);
+        self.update_hidden(buffer, true);
     }
 }
 
+/// Character offsets of the selection, or the cursor twice if nothing is selected.
+fn selection(buffer: &gtk::TextBuffer) -> (i32, i32) {
+    let insert = buffer.iter_at_mark(&buffer.get_insert()).offset();
+    let bound = buffer.iter_at_mark(&buffer.selection_bound()).offset();
+    (insert.min(bound), insert.max(bound))
+}
+
+/// A span in GTK character offsets.
+#[derive(Debug, PartialEq)]
+struct CharSpan {
+    range: Range<i32>,
+    style: Style,
+    element: Range<i32>,
+}
+
 /// Converts the core's byte ranges to the character offsets GTK uses, in one pass.
-fn char_ranges(text: &str, spans: &[Span]) -> Vec<(Range<usize>, Style)> {
+/// Spans beyond GTK's `i32` offsets are dropped.
+fn char_spans(text: &str, spans: &[Span]) -> Vec<CharSpan> {
     let mut bounds: Vec<usize> = spans
         .iter()
-        .flat_map(|span| [span.range.start, span.range.end])
+        .flat_map(|span| [span.range.start, span.range.end, span.element.start, span.element.end])
         .collect();
     bounds.sort_unstable();
     bounds.dedup();
     let mut chars_at = Vec::with_capacity(bounds.len());
-    let (mut byte, mut chars) = (0, 0);
+    let (mut byte, mut chars) = (0, 0usize);
     for &bound in &bounds {
         chars += text.get(byte..bound).map_or(0, |part| part.chars().count());
         byte = bound;
-        chars_at.push(chars);
+        chars_at.push(i32::try_from(chars).ok());
     }
-    let to_chars = |byte: usize| bounds.binary_search(&byte).map(|i| chars_at[i]).unwrap_or(0);
+    let to_chars = |byte: usize| bounds.binary_search(&byte).ok().and_then(|i| chars_at[i]);
+    let convert = |range: &Range<usize>| Some(to_chars(range.start)?..to_chars(range.end)?);
     spans
         .iter()
-        .map(|span| (to_chars(span.range.start)..to_chars(span.range.end), span.style))
+        .filter_map(|span| {
+            Some(CharSpan { range: convert(&span.range)?, style: span.style, element: convert(&span.element)? })
+        })
         .collect()
 }
 
@@ -252,10 +352,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn char_ranges_count_characters_not_bytes() {
+    fn char_spans_count_characters_not_bytes() {
         let text = "ä **ö** ü";
-        let spans = [Span { range: 3..9, style: Style::Strong }];
+        let spans = [Span { range: 3..5, style: Style::Markup, element: 3..9 }];
         assert_eq!(text.get(3..9), Some("**ö**"));
-        assert_eq!(char_ranges(text, &spans), [(2..7, Style::Strong)]);
+        assert_eq!(
+            char_spans(text, &spans),
+            [CharSpan { range: 2..4, style: Style::Markup, element: 2..7 }]
+        );
     }
 }

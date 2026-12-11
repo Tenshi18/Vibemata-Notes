@@ -37,7 +37,12 @@ pub enum Style {
     TaskMarker,
     /// An inline `#tag`.
     Tag,
-    /// Syntax punctuation: `#` of headings, `**`, `[`, `](url)`, list bullets.
+    /// A list bullet or number, including the space after it. Stays visible in
+    /// live preview.
+    ListMarker,
+    /// Syntax punctuation that live preview hides away from the cursor: `#` of
+    /// headings, `**`, `[`, `](url)`, backticks, `$`, `>`. Never contains a line break
+    /// that the rendered text needs.
     Markup,
 }
 
@@ -47,6 +52,44 @@ pub struct Span {
     /// Byte offsets; always on `char` boundaries.
     pub range: Range<usize>,
     pub style: Style,
+    /// The element the span belongs to, without a trailing line break. Live
+    /// preview shows [`Style::Markup`] only while the cursor or selection touches
+    /// this range: `**` while the cursor is in or at the edge of the bold text, `#`
+    /// while it is on the heading. For other styles it equals `range`.
+    pub element: Range<usize>,
+}
+
+/// Collects spans, shifting offsets past a skipped byte-order mark.
+struct Spans {
+    list: Vec<Span>,
+    offset: usize,
+}
+
+impl Spans {
+    fn add(&mut self, range: Range<usize>, style: Style) {
+        self.add_with_element(range.clone(), style, range);
+    }
+
+    fn add_markup(&mut self, range: Range<usize>, element: Range<usize>) {
+        self.add_with_element(range, Style::Markup, element);
+    }
+
+    fn add_with_element(&mut self, range: Range<usize>, style: Style, element: Range<usize>) {
+        if !range.is_empty() {
+            let offset = self.offset;
+            self.list.push(Span {
+                range: range.start + offset..range.end + offset,
+                style,
+                element: element.start + offset..element.end + offset,
+            });
+        }
+    }
+}
+
+/// `range` without a trailing line break.
+fn without_line_break(source: &str, range: &Range<usize>) -> Range<usize> {
+    let kept = source[range.clone()].trim_end_matches(['\r', '\n']);
+    range.start..range.start + kept.len()
 }
 
 /// Extensions enabled for every parse, so both clients read notes the same way.
@@ -60,20 +103,22 @@ pub(crate) fn parser_options() -> Options {
         | Options::ENABLE_WIKILINKS
 }
 
-/// Which syntax around an element's content is marked as [`Style::Markup`].
+/// How the syntax around an element's content (its children) is styled.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Markup {
+enum Gaps {
     None,
-    /// Before the first child only (list bullets).
-    Leading,
-    /// Before the first child and after the last one (`**`, `# `, `](url)`).
-    Both,
+    /// Before the first child, as [`Style::ListMarker`].
+    ListMarker,
+    /// Before the first child and after the last one, as [`Style::Markup`]
+    /// (`**`, `# `, `](url)`).
+    Markup,
 }
 
 /// An element whose end has not been reached yet.
 struct Open {
     range: Range<usize>,
-    markup: Markup,
+    gaps: Gaps,
+    quote: bool,
     /// Start of the first child, end of the last one.
     first: Option<usize>,
     last: usize,
@@ -93,12 +138,7 @@ impl Open {
 pub fn highlight(text: &str) -> Vec<Span> {
     let offset = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
     let source = &text[offset..];
-    let mut spans = Vec::new();
-    let mut push = |range: Range<usize>, style: Style| {
-        if !range.is_empty() {
-            spans.push(Span { range: range.start + offset..range.end + offset, style });
-        }
-    };
+    let mut spans = Spans { list: Vec::new(), offset };
     let mut stack: Vec<Open> = Vec::new();
 
     for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
@@ -107,35 +147,47 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 if let Some(parent) = stack.last_mut() {
                     parent.first.get_or_insert(range.start);
                 }
-                let (style, markup) = match &tag {
-                    Tag::Heading { level, .. } => (Some(Style::Heading(heading_level(*level))), Markup::Both),
-                    Tag::Strong => (Some(Style::Strong), Markup::Both),
-                    Tag::Emphasis => (Some(Style::Emphasis), Markup::Both),
-                    Tag::Strikethrough => (Some(Style::Strikethrough), Markup::Both),
-                    Tag::Link { .. } | Tag::Image { .. } => (Some(Style::Link), Markup::Both),
-                    Tag::Item => (None, Markup::Leading),
-                    Tag::CodeBlock(_) => (Some(Style::CodeBlock), Markup::None),
-                    Tag::BlockQuote(_) => (Some(Style::BlockQuote), Markup::None),
-                    Tag::Table(_) => (Some(Style::Table), Markup::None),
-                    Tag::MetadataBlock(_) => (Some(Style::FrontMatter), Markup::None),
-                    Tag::HtmlBlock => (Some(Style::Html), Markup::None),
-                    _ => (None, Markup::None),
+                let (style, gaps) = match &tag {
+                    Tag::Heading { level, .. } => (Some(Style::Heading(heading_level(*level))), Gaps::Markup),
+                    Tag::Strong => (Some(Style::Strong), Gaps::Markup),
+                    Tag::Emphasis => (Some(Style::Emphasis), Gaps::Markup),
+                    Tag::Strikethrough => (Some(Style::Strikethrough), Gaps::Markup),
+                    Tag::Link { .. } | Tag::Image { .. } => (Some(Style::Link), Gaps::Markup),
+                    Tag::Item => (None, Gaps::ListMarker),
+                    Tag::CodeBlock(_) => (Some(Style::CodeBlock), Gaps::None),
+                    Tag::BlockQuote(_) => (Some(Style::BlockQuote), Gaps::None),
+                    Tag::Table(_) => (Some(Style::Table), Gaps::None),
+                    Tag::MetadataBlock(_) => (Some(Style::FrontMatter), Gaps::None),
+                    Tag::HtmlBlock => (Some(Style::Html), Gaps::None),
+                    _ => (None, Gaps::None),
                 };
                 if let Some(style) = style {
-                    push(range.clone(), style);
+                    spans.add(range.clone(), style);
+                }
+                let quote = matches!(tag, Tag::BlockQuote(_));
+                // The outermost quote marks the `>` of all nested ones.
+                if quote && !stack.iter().any(|open| open.quote) {
+                    for (marker, line) in quote_markers(source, range.clone()) {
+                        spans.add_markup(marker, line);
+                    }
                 }
                 let opaque = matches!(tag, Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::HtmlBlock);
                 let scan_tags = !opaque && stack.last().is_none_or(|parent| parent.scan_tags);
-                stack.push(Open { last: range.start, range, markup, first: None, scan_tags });
+                stack.push(Open { last: range.start, range, gaps, quote, first: None, scan_tags });
             }
             Event::End(_) => {
                 let Some(open) = stack.pop() else { continue };
                 if let Some(first) = open.first {
-                    if open.markup != Markup::None {
-                        push(open.range.start..first, Style::Markup);
-                    }
-                    if open.markup == Markup::Both {
-                        push(open.last..open.range.end, Style::Markup);
+                    match open.gaps {
+                        Gaps::None => {}
+                        Gaps::ListMarker => spans.add(open.range.start..first, Style::ListMarker),
+                        Gaps::Markup => {
+                            let element = without_line_break(source, &open.range);
+                            spans.add_markup(open.range.start..first, element.clone());
+                            // Keep the line break that ends a heading: hiding it would
+                            // join the heading with the next line.
+                            spans.add_markup(open.last.min(element.end)..element.end, element);
+                        }
                     }
                 }
                 if let Some(parent) = stack.last_mut() {
@@ -149,21 +201,31 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 match leaf {
                     Event::Text(_) if stack.last().is_none_or(|open| open.scan_tags) => {
                         for tag in find_tags(source, range) {
-                            push(tag, Style::Tag);
+                            spans.add(tag, Style::Tag);
                         }
                     }
-                    Event::Code(_) => push(range, Style::Code),
-                    Event::InlineMath(_) | Event::DisplayMath(_) => push(range, Style::Math),
-                    Event::Html(_) | Event::InlineHtml(_) => push(range, Style::Html),
-                    Event::FootnoteReference(_) => push(range, Style::FootnoteReference),
-                    Event::Rule => push(range, Style::Rule),
-                    Event::TaskListMarker(_) => push(range, Style::TaskMarker),
+                    Event::Code(_) => {
+                        for delimiter in delimiters(source, &range, '`') {
+                            spans.add_markup(delimiter, range.clone());
+                        }
+                        spans.add(range, Style::Code);
+                    }
+                    Event::InlineMath(_) | Event::DisplayMath(_) => {
+                        for delimiter in delimiters(source, &range, '$') {
+                            spans.add_markup(delimiter, range.clone());
+                        }
+                        spans.add(range, Style::Math);
+                    }
+                    Event::Html(_) | Event::InlineHtml(_) => spans.add(range, Style::Html),
+                    Event::FootnoteReference(_) => spans.add(range, Style::FootnoteReference),
+                    Event::Rule => spans.add(range, Style::Rule),
+                    Event::TaskListMarker(_) => spans.add(range, Style::TaskMarker),
                     _ => {}
                 }
             }
         }
     }
-    spans
+    spans.list
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -175,6 +237,45 @@ fn heading_level(level: HeadingLevel) -> u8 {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
+}
+
+/// The runs of `delimiter` at both ends of `range` (backticks, `$`).
+fn delimiters(source: &str, range: &Range<usize>, delimiter: char) -> [Range<usize>; 2] {
+    let text = &source[range.clone()];
+    let leading = text.len() - text.trim_start_matches(delimiter).len();
+    let trailing = text.len() - text.trim_end_matches(delimiter).len();
+    if leading + trailing >= text.len() {
+        return [0..0, 0..0];
+    }
+    [range.start..range.start + leading, range.end - trailing..range.end]
+}
+
+/// The `>` markers (with one following space each) at the start of every line
+/// of a block quote, including those of nested quotes, each with its line.
+fn quote_markers(source: &str, range: Range<usize>) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut markers = Vec::new();
+    let mut line_start = range.start;
+    while line_start < range.end {
+        let line_end = source[line_start..range.end]
+            .find('\n')
+            .map_or(range.end, |i| line_start + i);
+        let line = &source[line_start..line_end];
+        let mut rest = line.trim_start_matches([' ', '\t']);
+        let start = line_start + (line.len() - rest.len());
+        while let Some(after) = rest.strip_prefix('>') {
+            rest = after.strip_prefix(' ').unwrap_or(after);
+            let spaced = rest.trim_start_matches(' ');
+            if spaced.starts_with('>') {
+                rest = spaced;
+            }
+        }
+        let end = line_end - rest.len();
+        if end > start {
+            markers.push((start..end, line_start..line_end));
+        }
+        line_start = line_end + 1;
+    }
+    markers
 }
 
 fn is_tag_char(c: char) -> bool {
@@ -224,7 +325,7 @@ mod tests {
         let headings = spans_of(text, Style::Heading(1));
         assert_eq!(headings.len(), 1);
         assert!(headings[0].starts_with("# Title"));
-        assert!(spans_of(text, Style::Markup).contains(&"# "));
+        assert_eq!(spans_of(text, Style::Markup), ["# "]);
     }
 
     #[test]
@@ -268,7 +369,35 @@ mod tests {
         let text = "- [ ] todo $x^2$\n";
         assert_eq!(spans_of(text, Style::TaskMarker), ["[ ]"]);
         assert_eq!(spans_of(text, Style::Math), ["$x^2$"]);
-        assert!(spans_of(text, Style::Markup).contains(&"- "));
+        assert_eq!(spans_of(text, Style::ListMarker), ["- "]);
+        assert_eq!(spans_of(text, Style::Markup), ["$", "$"]);
+    }
+
+    #[test]
+    fn hides_closing_heading_syntax_but_not_line_breaks() {
+        let text = "## Title ##\n\nSetext\n===\n";
+        assert_eq!(spans_of(text, Style::Markup), ["## ", " ##", "\n==="]);
+    }
+
+    #[test]
+    fn markup_belongs_to_its_element() {
+        let text = "# Title\n\na **b** `c` d\n> q\n";
+        let elements: Vec<(&str, &str)> = highlight(text)
+            .into_iter()
+            .filter(|span| span.style == Style::Markup)
+            .map(|span| (&text[span.range], &text[span.element]))
+            .collect();
+        assert_eq!(
+            elements,
+            [("# ", "# Title"), ("**", "**b**"), ("**", "**b**"), ("`", "`c`"), ("`", "`c`"), ("> ", "> q")]
+        );
+    }
+
+    #[test]
+    fn marks_code_backticks_and_quote_markers() {
+        let text = "> quoted `code`\n> > nested\n";
+        assert_eq!(spans_of(text, Style::Markup), ["> ", "> > ", "`", "`"]);
+        assert_eq!(spans_of(text, Style::Code), ["`code`"]);
     }
 
     #[test]
