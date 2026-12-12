@@ -25,7 +25,7 @@ Vaults are ordinary Markdown folders that users also edit with other apps (Obsid
 - Existing Obsidian vaults open directly and are left untouched.
 - Indexes do not churn through Syncthing, and plaintext indexes of encrypted vaults never sync.
 - Each device builds its own index on first open, which takes time on large vaults.
-- **Open:** where trash and version history live (Requirements §2, §6).
+- **Open:** where version history lives (Requirements §2, §6). Deleted notes go to the system trash for now (ADR-0009).
   - Inside the vault, they sync and could expose plaintext.
   - Per device, they cannot recover a deletion made on another device.
   - To be decided together with the encryption design.

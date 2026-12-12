@@ -26,7 +26,7 @@ Other editors and Syncthing change vault files while the app is open. Editors sa
   - **Use disk version.**
   - **Keep my edits:** overwrite only the disk version the user was shown. If the file changed again, the write fails and the conflict is shown again.
   - **If the file was deleted:** recreate it, or discard the edits.
-- Switching notes or vaults is refused while unsaved edits cannot be saved.
+- Notes with unsaved edits that are not shown are checked too. If the disk changed, they are marked as conflicted, and the conflict is shown when the note is opened. Saving them (Save All) fails for such notes (ADR-0010).
 
 ## Consequences
 
