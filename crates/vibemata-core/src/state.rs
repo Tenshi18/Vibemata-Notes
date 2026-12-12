@@ -225,23 +225,29 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StateError> {
 /// directory. The directory is private to the user (0700) and the file too
 /// (0600): note paths are private.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StateError> {
-    let io_error = |err| StateError::Io(path.to_path_buf(), err);
     let text = toml::to_string_pretty(value).map_err(|err| StateError::Corrupt(path.to_path_buf(), err.to_string()))?;
-    let dir = path.parent().ok_or_else(|| io_error(io::ErrorKind::InvalidInput.into()))?;
-    DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(io_error)?;
-    let name = path.file_name().ok_or_else(|| io_error(io::ErrorKind::InvalidInput.into()))?;
+    write_private_atomically(path, text.as_bytes()).map_err(|err| StateError::Io(path.to_path_buf(), err))
+}
+
+/// Writes a per-device file atomically (temporary file, then rename), creating
+/// its directory. Both are private to the user: the directory 0700, the file
+/// 0600. Also used for caches (ADR-0011).
+pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let temp = dir.join(format!(".{}.tmp-{}", name.to_string_lossy(), std::process::id()));
-    let result = write_private(&temp, &text).and_then(|()| fs::rename(&temp, path));
+    let result = write_private(&temp, bytes).and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result.map_err(io_error)
+    result
 }
 
 /// Writes and syncs a new file readable only by the user.
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()
 }
 

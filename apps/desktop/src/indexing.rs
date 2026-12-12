@@ -16,7 +16,7 @@ use vibemata_core::vault::NotePath;
 use vibemata_core::watch::VaultChanges;
 
 use crate::switcher::{self, Entry};
-use crate::{Ui, profile};
+use crate::{Ui, profile, workspace};
 
 /// How many recently used notes the quick switcher lists before anything is typed.
 const RECENT_NOTES: usize = 20;
@@ -133,21 +133,40 @@ impl Ui {
     /// Builds the index on a worker thread, starting from the current one, so
     /// unchanged notes are not read again. Queries keep using the current index
     /// until the new one is ready.
+    ///
+    /// The worker also does the snapshot's file work (ADR-0011): the first build
+    /// for a vault starts from the snapshot in the cache, and every build saves
+    /// one, so the next launch only reads notes that changed meanwhile. A
+    /// snapshot that cannot be used is reported on stderr and rebuilt.
     fn build_index(self: &Rc<Self>) {
         let (vault, previous, generation) = {
             let mut state = self.state.borrow_mut();
             let Some(vault) = state.vault.clone() else { return };
             state.indexing.running = true;
-            (vault, state.index.clone().unwrap_or_default(), state.indexing.generation)
+            (vault, state.index.clone(), state.indexing.generation)
         };
+        let snapshot = workspace::index_snapshot_path(vault.root());
         let (sender, receiver) = async_channel::bounded(1);
         let spawned = std::thread::Builder::new().name("vault-index".into()).spawn(move || {
             let started = std::time::Instant::now();
+            let previous = previous.unwrap_or_else(|| match snapshot.as_deref().map(VaultIndex::load_snapshot) {
+                Some(Ok(Some(index))) => index,
+                Some(Err(err)) => {
+                    eprintln!("vibemata: {err}");
+                    VaultIndex::default()
+                }
+                Some(Ok(None)) | None => VaultIndex::default(),
+            });
             let result = VaultIndex::build(&vault, previous);
             profile::note(|| {
                 let notes = result.as_ref().map_or(0, VaultIndex::note_count);
                 format!("index {notes} notes: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0)
             });
+            if let (Ok(index), Some(snapshot)) = (&result, &snapshot)
+                && let Err(err) = index.save_snapshot(snapshot)
+            {
+                eprintln!("vibemata: {err}");
+            }
             let _ = sender.send_blocking(result);
         });
         if let Err(err) = spawned {

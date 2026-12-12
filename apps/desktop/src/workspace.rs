@@ -72,17 +72,29 @@ impl Persistence {
     }
 }
 
-/// `$XDG_STATE_HOME/vibemata`, or `~/.local/state/vibemata`. The XDG spec says
-/// relative values must be ignored.
+/// `$XDG_STATE_HOME/vibemata`, or `~/.local/state/vibemata`.
 fn state_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
+    xdg_dir("XDG_STATE_HOME", ".local/state")
+}
+
+/// Where the vault index of `vault_root` is cached (ADR-0002, ADR-0011):
+/// `$XDG_CACHE_HOME/vibemata/<vault key>/index.bin`, `$XDG_CACHE_HOME`
+/// defaulting to `~/.cache`.
+pub fn index_snapshot_path(vault_root: &Path) -> Option<PathBuf> {
+    Some(xdg_dir("XDG_CACHE_HOME", ".cache")?.join(state::vault_key(vault_root)).join("index.bin"))
+}
+
+/// `$<variable>/vibemata`, or `~/<fallback>/vibemata`. The XDG spec says
+/// relative values must be ignored.
+fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    let base = std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|home| home.is_absolute())
-                .map(|home| home.join(".local/state"))
+                .map(|home| home.join(fallback))
         })?;
     Some(base.join("vibemata"))
 }

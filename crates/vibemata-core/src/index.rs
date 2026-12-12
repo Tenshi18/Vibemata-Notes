@@ -7,17 +7,31 @@
 //! a file whose size and modification time are unchanged is not read again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::meta::{Link, LinkSyntax, NoteMeta, note_meta};
-use crate::vault::{FileStamp, NotePath, Vault, VaultError};
+use crate::state::write_private_atomically;
+use crate::vault::{FileStamp, FolderPath, NotePath, Vault, VaultError};
+
+/// Starts every snapshot file, followed by [`SNAPSHOT_VERSION`].
+const SNAPSHOT_MAGIC: &[u8; 8] = b"VMNINDEX";
+/// Changed whenever the snapshot's content changes shape, including any type in
+/// [`NoteMeta`]; an older snapshot is then discarded and the index rebuilt.
+const SNAPSHOT_VERSION: u32 = 1;
+/// Files modified this close to when a snapshot was written may have changed
+/// again within the same timestamp, so their stamps are not trusted (Git's
+/// "racily clean" entries).
+const RACY_WINDOW_NS: i128 = 2_000_000_000;
 
 /// A note in the index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedNote {
     pub stamp: FileStamp,
     pub meta: NoteMeta,
@@ -231,6 +245,71 @@ impl VaultIndex {
         matches
     }
 
+    /// Writes the index to `path` (a per-device cache, ADR-0011): atomically,
+    /// readable only by the user. Paths that are not UTF-8 are left out; they
+    /// are read again next time.
+    pub fn save_snapshot(&self, path: &Path) -> Result<(), SnapshotError> {
+        let written_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| {
+            i128::try_from(since.as_nanos()).unwrap_or(i128::MAX)
+        });
+        let snapshot = Snapshot {
+            written_ns,
+            notes: self
+                .notes
+                .iter()
+                .filter_map(|(path, note)| Some((path.as_path().to_str()?.to_string(), note.clone())))
+                .collect(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter_map(|(path, stamp)| Some((path.to_str()?.to_string(), *stamp)))
+                .collect(),
+        };
+        let body = postcard::to_allocvec(&snapshot).map_err(|err| SnapshotError::Corrupt(err.to_string()))?;
+        let mut bytes = Vec::with_capacity(12 + body.len());
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        write_private_atomically(path, &bytes).map_err(SnapshotError::Io)
+    }
+
+    /// Reads an index written by [`VaultIndex::save_snapshot`]; `Ok(None)` if
+    /// there is none. Pass it to [`VaultIndex::build`], which checks every file
+    /// against it. Every path is validated like any other vault path, and files
+    /// modified around the time it was written are read again.
+    pub fn load_snapshot(path: &Path) -> Result<Option<Self>, SnapshotError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(SnapshotError::Io(err)),
+        };
+        let body = bytes
+            .strip_prefix(SNAPSHOT_MAGIC.as_slice())
+            .and_then(|rest| rest.split_first_chunk::<4>())
+            .filter(|(version, _)| u32::from_le_bytes(**version) == SNAPSHOT_VERSION)
+            .map(|(_, body)| body)
+            .ok_or_else(|| SnapshotError::Corrupt("not a snapshot of this version".to_string()))?;
+        let snapshot: Snapshot = postcard::from_bytes(body).map_err(|err| SnapshotError::Corrupt(err.to_string()))?;
+        let trusted = |stamp: FileStamp| {
+            if stamp.modified_ns >= snapshot.written_ns - RACY_WINDOW_NS { FileStamp::default() } else { stamp }
+        };
+        let mut index = Self::default();
+        for (path, mut note) in snapshot.notes {
+            let path = NotePath::new(&path).map_err(|_| SnapshotError::Corrupt(format!("invalid note path {path:?}")))?;
+            note.stamp = trusted(note.stamp);
+            index.notes.insert(path, note);
+        }
+        for (path, stamp) in snapshot.attachments {
+            let path = FolderPath::new(&path)
+                .ok()
+                .filter(|path| !path.is_root())
+                .ok_or_else(|| SnapshotError::Corrupt(format!("invalid file path {path:?}")))?;
+            index.attachments.insert(path.as_path().to_path_buf(), trusted(stamp));
+        }
+        index.lookup = Lookup::new(&index);
+        Ok(Some(index))
+    }
+
     fn links_where(&self, keep: impl Fn(&NotePath, &Resolution) -> bool) -> Vec<LinkRef> {
         let mut found = Vec::new();
         for (from, note) in &self.notes {
@@ -278,6 +357,34 @@ impl VaultIndex {
         Ok(())
     }
 }
+
+/// The content of a snapshot file, after its header.
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    /// When it was written, in nanoseconds since the Unix epoch.
+    written_ns: i128,
+    notes: Vec<(String, IndexedNote)>,
+    attachments: Vec<(String, FileStamp)>,
+}
+
+/// A snapshot could not be read or written. Callers rebuild the index; the
+/// snapshot is only a cache.
+#[derive(Debug)]
+pub enum SnapshotError {
+    Io(std::io::Error),
+    Corrupt(String),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "index snapshot: {err}"),
+            Self::Corrupt(reason) => write!(f, "unusable index snapshot: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
 
 /// The files a link target can name, by normalized name and by normalized path.
 #[derive(Debug, Clone, Default)]
@@ -744,6 +851,63 @@ mod tests {
         let grocery = index.find_notes("grocer", 10);
         assert_eq!((grocery[0].path.to_string(), grocery[0].matched.as_str()), ("misc/y.md".into(), "Groceries"));
         assert!(index.find_notes("  ", 10).is_empty());
+    }
+
+    #[test]
+    fn snapshots_round_trip_and_spare_reading_unchanged_notes() {
+        let (dir, vault) = vault_with(&[("a.md", "#tag [[b]]"), ("b.md", ""), ("img.png", "")]);
+        let index = VaultIndex::build(&vault, VaultIndex::default()).unwrap();
+        let file = dir.path().join("cache/index.bin");
+        index.save_snapshot(&file).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+
+        let loaded = VaultIndex::load_snapshot(&file).unwrap().unwrap();
+        assert_eq!(loaded.notes_with_tag("tag"), [note("a.md")]);
+        assert_eq!(resolve_all(&loaded, "a.md"), [to_note("b.md")]);
+        assert!(loaded.attachments.contains_key(Path::new("img.png")));
+        // Just written, so every stamp is within the racy window: not trusted.
+        assert!(loaded.notes.values().all(|note| note.stamp == FileStamp::default()));
+    }
+
+    #[test]
+    fn stamps_older_than_the_snapshot_are_trusted() {
+        let (dir, vault) = vault_with(&[("a.md", "#real")]);
+        let mut index = VaultIndex::build(&vault, VaultIndex::default()).unwrap();
+        let stamp = index.notes[&note("a.md")].stamp;
+        // As if the file had been modified a minute before the snapshot.
+        let old = FileStamp { modified_ns: stamp.modified_ns - 60_000_000_000, ..stamp };
+        index.notes.get_mut(&note("a.md")).unwrap().stamp = old;
+        let file = dir.path().join("index.bin");
+        index.save_snapshot(&file).unwrap();
+        assert_eq!(VaultIndex::load_snapshot(&file).unwrap().unwrap().notes[&note("a.md")].stamp, old);
+    }
+
+    #[test]
+    fn missing_foreign_or_tampered_snapshots_are_not_used() {
+        let dir = TempDir::new();
+        let file = dir.path().join("index.bin");
+        assert!(VaultIndex::load_snapshot(&file).unwrap().is_none());
+
+        fs::write(&file, b"garbage").unwrap();
+        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
+
+        let mut other_version = SNAPSHOT_MAGIC.to_vec();
+        other_version.extend_from_slice(&(SNAPSHOT_VERSION + 1).to_le_bytes());
+        fs::write(&file, other_version).unwrap();
+        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
+
+        // A path leading out of the vault is refused, not trusted.
+        let snapshot = Snapshot {
+            written_ns: 0,
+            notes: vec![("../outside.md".into(), IndexedNote { stamp: FileStamp::default(), meta: NoteMeta::default(), error: None })],
+            attachments: Vec::new(),
+        };
+        let mut bytes = SNAPSHOT_MAGIC.to_vec();
+        bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&postcard::to_allocvec(&snapshot).unwrap());
+        fs::write(&file, bytes).unwrap();
+        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
     }
 
     #[test]

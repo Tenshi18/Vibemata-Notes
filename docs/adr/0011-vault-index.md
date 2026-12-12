@@ -52,9 +52,12 @@ The vault format (`docs/vault-format.md`) already defines tags, front matter and
 
 - **The index lives in memory** in a core type, `index::VaultIndex`. A vault of 10 000 notes needs a few tens of MB.
 - **It is saved as a snapshot** in the per-device cache (ADR-0002), at `$XDG_CACHE_HOME/vibemata/<vault-key>/index.bin` (`vault_key` from ADR-0008).
-  - Format: `postcard` (serde) behind a header with a format version.
+  - Format: `postcard` (serde) behind a header: the magic bytes `VMNINDEX` and a format version, raised whenever the content changes shape.
+  - Every path read back is validated like any other vault path, so a damaged or tampered cache cannot point outside the vault.
   - Written atomically, files `0600` (as in ADR-0008).
-  - Any version mismatch or decoding error discards it and rebuilds; the cache can always be rebuilt.
+  - Any version mismatch or decoding error discards it and rebuilds; the cache can always be rebuilt. The problem is reported on stderr, as for state files (ADR-0008).
+  - The worker thread loads it before the first indexing pass and saves it after every pass. It is not rewritten for each small update while the app runs: a slightly older snapshot only means that a few more changed files are read on the next opening.
+  - **Racy stamps:** a file changed twice within the timestamp's resolution, around the time the snapshot was written, could keep the same size and time. Stamps within 2 seconds of the snapshot's write time are therefore not trusted, and those files are read again, as Git does with "racily clean" entries.
   - Encrypted vaults will protect it like their other caches (§6); until then, it holds the same plaintext as the vault.
 - **On opening a vault:** the snapshot is loaded, then every file is checked like a Git index:
   - Size and modification time unchanged: kept.
