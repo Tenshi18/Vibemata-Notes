@@ -94,7 +94,7 @@ impl Spans {
 }
 
 /// `range` without a trailing line break.
-fn without_line_break(source: &str, range: &Range<usize>) -> Range<usize> {
+pub(crate) fn without_line_break(source: &str, range: &Range<usize>) -> Range<usize> {
     let kept = source[range.clone()].trim_end_matches(['\r', '\n']);
     range.start..range.start + kept.len()
 }
@@ -327,7 +327,7 @@ pub fn list_enter(line: &str, cursor: usize) -> Option<ListEnter> {
     Some(ListEnter::Continue(format!("\n{}{} {task}", prefix.indent, prefix.next_marker)))
 }
 
-fn heading_level(level: HeadingLevel) -> u8 {
+pub(crate) fn heading_level(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
         HeadingLevel::H2 => 2,
@@ -384,7 +384,7 @@ fn is_tag_char(c: char) -> bool {
 /// Finds inline tags starting inside `range` of `source` (vault format §4): `#`
 /// at the start or after whitespace, then tag characters, at least one non-digit.
 /// A tag may run past `range`, because the parser splits text at characters like `_`.
-fn find_tags(source: &str, range: Range<usize>) -> Vec<Range<usize>> {
+pub(crate) fn find_tags(source: &str, range: Range<usize>) -> Vec<Range<usize>> {
     let mut tags = Vec::new();
     let mut search_from = range.start;
     while let Some(found) = source[search_from..range.end].find('#') {

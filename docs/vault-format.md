@@ -22,8 +22,8 @@ Status: **Draft**. This document is the public specification required by Require
 
 - An optional YAML block at the very start of a note, delimited by lines consisting of `---`.
 - Recognized keys (Obsidian/Joplin-compatible):
-  - `tags`: a list or a single string;
-  - `aliases`: a list or a single string;
+  - `tags`: a list, or a single string of tags separated by commas or spaces (as Obsidian accepts). A leading `#` is optional; invalid tags (§4) are ignored;
+  - `aliases`: a list, or a single string holding one alias;
   - `created` and `updated`: ISO 8601;
   - `title`: used by Joplin exports. The display title otherwise comes from the file name.
 - Unknown keys are preserved verbatim. When the app edits front matter, it changes only the keys being edited and preserves order, comments and formatting where possible.

@@ -12,6 +12,7 @@ notify = "9.0.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+yaml-rust2 = "0.13.2"
 
 [lints]
 workspace = true
