@@ -1,0 +1,131 @@
+//! Remembering the workspace between launches (ADR-0008).
+//!
+//! Files live in `$XDG_STATE_HOME/vibemata` (default `~/.local/state/vibemata`):
+//! `app.toml` for recent vaults and the window, and
+//! `vaults/<vault key>/workspace.toml` for each vault. Plain files rather than
+//! GSettings, so the app needs no installed schema and behaves the same on any
+//! desktop or window manager. Every failure here is reported on stderr and
+//! otherwise ignored: losing state must never stop the app.
+
+use std::path::{Path, PathBuf};
+
+use vibemata_core::state::{self, AppState, WorkspaceState};
+
+const APP_FILE: &str = "app.toml";
+const WORKSPACE_FILE: &str = "workspace.toml";
+
+pub struct Persistence {
+    /// `None` if neither `XDG_STATE_HOME` nor `HOME` is set: nothing is stored.
+    dir: Option<PathBuf>,
+    app: AppState,
+    /// The open vault's workspace and the file it is stored in.
+    workspace: Option<(PathBuf, WorkspaceState)>,
+}
+
+impl Persistence {
+    pub fn load() -> Self {
+        let dir = state_dir();
+        let app = dir
+            .as_ref()
+            .map(|dir| load_or_default(state::load(&dir.join(APP_FILE))))
+            .unwrap_or_default();
+        Self { dir, app, workspace: None }
+    }
+
+    pub fn app(&self) -> &AppState {
+        &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut AppState {
+        &mut self.app
+    }
+
+    /// Switches to `root`'s workspace (loading it) and records the vault as recent.
+    pub fn open_vault(&mut self, root: &Path) -> &WorkspaceState {
+        self.app.add_recent_vault(root);
+        let file = self
+            .dir
+            .as_ref()
+            .map(|dir| dir.join("vaults").join(state::vault_key(root)).join(WORKSPACE_FILE));
+        let workspace = file.as_deref().map(|file| load_or_default(state::load(file))).unwrap_or_default();
+        let (_, workspace) = self.workspace.insert((file.unwrap_or_default(), workspace));
+        workspace
+    }
+
+    pub fn workspace_mut(&mut self) -> Option<&mut WorkspaceState> {
+        self.workspace.as_mut().map(|(_, workspace)| workspace)
+    }
+
+    pub fn workspace(&self) -> Option<&WorkspaceState> {
+        self.workspace.as_ref().map(|(_, workspace)| workspace)
+    }
+
+    /// Writes the app state and the open vault's workspace.
+    pub fn save(&self) {
+        let Some(dir) = &self.dir else { return };
+        report(state::save(&dir.join(APP_FILE), &self.app));
+        if let Some((file, workspace)) = &self.workspace
+            && !file.as_os_str().is_empty()
+        {
+            report(state::save(file, workspace));
+        }
+    }
+}
+
+/// `$XDG_STATE_HOME/vibemata`, or `~/.local/state/vibemata`. The XDG spec says
+/// relative values must be ignored.
+fn state_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/state"))
+        })?;
+    Some(base.join("vibemata"))
+}
+
+fn load_or_default<T: Default>(loaded: Result<Option<T>, state::StateError>) -> T {
+    match loaded {
+        Ok(value) => value.unwrap_or_default(),
+        Err(err) => {
+            eprintln!("vibemata: starting with fresh state: {err}");
+            T::default()
+        }
+    }
+}
+
+fn report(result: Result<(), state::StateError>) {
+    if let Err(err) = result {
+        eprintln!("vibemata: could not save state: {err}");
+    }
+}
+
+/// Converts a GTK character offset in `text` to a UTF-8 byte offset.
+pub fn char_to_byte(text: &str, chars: i32) -> usize {
+    let chars = usize::try_from(chars).unwrap_or(0);
+    text.char_indices().nth(chars).map_or(text.len(), |(byte, _)| byte)
+}
+
+/// Converts a stored byte offset (which may be stale) to a GTK character offset.
+pub fn byte_to_char(text: &str, byte: usize) -> i32 {
+    let byte = state::clamp_offset(text, byte);
+    i32::try_from(text[..byte].chars().count()).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_convert_between_chars_and_bytes() {
+        let text = "aé b";
+        assert_eq!(char_to_byte(text, 2), 3);
+        assert_eq!(char_to_byte(text, 99), text.len());
+        assert_eq!(byte_to_char(text, 3), 2);
+        assert_eq!(byte_to_char(text, 2), 1); // inside "é": clamped down
+        assert_eq!(byte_to_char(text, 99), 4);
+    }
+}

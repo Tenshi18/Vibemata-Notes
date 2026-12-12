@@ -5,10 +5,14 @@
 //! External changes are picked up through the core's vault watcher: clean notes
 //! reload silently, and notes with unsaved edits enter a conflict state that the
 //! user resolves explicitly (ADR-0006). All vault access goes through the core.
+//! The last vault, open note, positions, mode and window size are restored on
+//! the next launch (ADR-0008).
 
 mod conflict;
 mod highlight;
 mod overlays;
+mod profile;
+mod workspace;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -18,11 +22,13 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use vibemata_core::markdown::{self, ListEnter};
+use vibemata_core::state::NotePosition;
 use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError};
 use vibemata_core::watch::VaultWatcher;
 
 use crate::conflict::Resolution;
 use crate::highlight::Highlighter;
+use crate::workspace::Persistence;
 
 const APP_ID: &str = "org.vibemata.Notes";
 /// Label for copies made while resolving conflicts: `Note (conflicted copy).md`.
@@ -33,6 +39,10 @@ const RESTORED_COPY_LABEL: &str = "restored";
 /// instead of before the next frame, so typing stays responsive.
 const LARGE_NOTE_CHARS: i32 = 100_000;
 const LARGE_NOTE_RESTYLE_DELAY: Duration = Duration::from_millis(80);
+/// Pause after the last cursor, scroll or note change before state is written.
+const STATE_SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Name of the mark used to scroll a restored note to its last top line.
+const RESTORE_TOP_MARK: &str = "vibemata-restore-top";
 
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -77,6 +87,8 @@ struct Ui {
     note_list: gtk::ListBox,
     editor: gtk::TextView,
     editor_scroll: gtk::ScrolledWindow,
+    paned: gtk::Paned,
+    cover: gtk::Picture,
     buffer: gtk::TextBuffer,
     highlighter: Highlighter,
     /// A styling update is scheduled.
@@ -86,6 +98,13 @@ struct Ui {
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
     save_action: gio::SimpleAction,
+    source_action: gio::SimpleAction,
+    /// Not borrowed across GTK calls either.
+    persistence: RefCell<Persistence>,
+    state_save_pending: Cell<bool>,
+    /// Incremented for each loaded note, so a stale `show_when_settled` callback
+    /// stops without showing the editor.
+    load_generation: Rc<Cell<u32>>,
     // Never hold a borrow across a GTK call that can emit signals (set_text,
     // select_row, remove, ...): the handlers borrow this again.
     state: RefCell<AppState>,
@@ -125,9 +144,19 @@ fn build_window(app: &adw::Application) {
         .use_markup(false)
         .revealed(false)
         .build();
+    // Shows a still image of the previous note while the next one settles
+    // (`Ui::cover_editor`). Never takes input.
+    let cover = gtk::Picture::builder()
+        .can_target(false)
+        .can_shrink(true)
+        .content_fit(gtk::ContentFit::Fill)
+        .visible(false)
+        .build();
+    let editor_overlay = gtk::Overlay::builder().child(&editor_scroll).build();
+    editor_overlay.add_overlay(&cover);
     let editor_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     editor_pane.append(&banner);
-    editor_pane.append(&editor_scroll);
+    editor_pane.append(&editor_overlay);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -182,6 +211,20 @@ fn build_window(app: &adw::Application) {
     let restore_action = gio::SimpleAction::new("restore-note", None);
     window.add_action(&restore_action);
 
+    // Only a starting size: tiling and scrolling window managers decide it.
+    let persistence = Persistence::load();
+    let saved_window = persistence.app().window;
+    if saved_window.width > 0 && saved_window.height > 0 {
+        window.set_default_size(saved_window.width, saved_window.height);
+    }
+    if saved_window.maximized {
+        window.maximize();
+    }
+    if saved_window.sidebar_width > 0 {
+        paned.set_position(saved_window.sidebar_width);
+    }
+    let last_vault = persistence.app().recent_vaults.first().cloned();
+
     let style_manager = adw::StyleManager::default();
     let highlighter = Highlighter::new(&editor, style_manager.is_dark(), true);
 
@@ -190,6 +233,8 @@ fn build_window(app: &adw::Application) {
         note_list: note_list.clone(),
         editor,
         editor_scroll,
+        paned,
+        cover,
         buffer: buffer.clone(),
         highlighter,
         restyle_pending: Cell::new(false),
@@ -197,6 +242,10 @@ fn build_window(app: &adw::Application) {
         banner: banner.clone(),
         toasts,
         save_action: save_action.clone(),
+        source_action: source_action.clone(),
+        persistence: RefCell::new(persistence),
+        state_save_pending: Cell::new(false),
+        load_generation: Rc::default(),
         state: RefCell::default(),
     });
 
@@ -236,7 +285,14 @@ fn build_window(app: &adw::Application) {
     ui.editor.add_controller(keys);
     buffer.connect_cursor_position_notify({
         let ui = Rc::clone(&ui);
-        move |_| ui.schedule_restyle(false)
+        move |_| {
+            ui.schedule_restyle(false);
+            ui.schedule_state_save();
+        }
+    });
+    ui.editor_scroll.vadjustment().connect_value_changed({
+        let ui = Rc::clone(&ui);
+        move |_| ui.schedule_state_save()
     });
     source_action.connect_activate({
         let ui = Rc::clone(&ui);
@@ -272,6 +328,10 @@ fn build_window(app: &adw::Application) {
     });
 
     window.present();
+    // A vault that was moved or deleted is skipped: the user opens another one.
+    if let Some(vault) = last_vault.filter(|vault| vault.is_dir()) {
+        ui.load_vault(&vault);
+    }
 }
 
 impl Ui {
@@ -291,7 +351,7 @@ impl Ui {
     fn replace_text(&self, text: &str) {
         self.state.borrow_mut().loading = true;
         self.buffer.begin_irreversible_action();
-        self.buffer.set_text(text);
+        profile::time("  set_text", || self.buffer.set_text(text));
         self.buffer.end_irreversible_action();
         self.state.borrow_mut().loading = false;
         // Style at once, so a newly loaded note never shows unstyled.
@@ -371,10 +431,204 @@ impl Ui {
     }
 
     /// Switches between source mode and live preview, keeping the cursor in view.
-    fn set_source_mode(&self, source: bool) {
+    fn set_source_mode(self: &Rc<Self>, source: bool) {
+        self.source_action.set_state(&source.to_variant());
         self.highlighter.set_live(&self.buffer, !source);
         self.editor
             .scroll_to_mark(&self.buffer.get_insert(), 0.0, false, 0.0, 0.0);
+        if let Some(workspace) = self.persistence.borrow_mut().workspace_mut() {
+            workspace.source_mode = source;
+        }
+        self.schedule_state_save();
+    }
+
+    /// Records the open note's cursor and first visible line in the workspace.
+    fn record_position(&self) {
+        let Some(path) = self.state.borrow().open.as_ref().map(|open| open.path.clone()) else {
+            return;
+        };
+        let Some(path) = path.as_path().to_str().map(str::to_owned) else { return };
+        let text = self.editor_text();
+        let cursor = self.buffer.cursor_position();
+        // The adjustment's value is the buffer y coordinate at the top of the view.
+        // (`iter_at_location` would need an x over text; x = 0 is in the margin.)
+        let y = self.editor_scroll.vadjustment().value() as i32;
+        let top = self.editor.line_at_y(y).0.offset();
+        let position = NotePosition {
+            cursor: workspace::char_to_byte(&text, cursor),
+            top: workspace::char_to_byte(&text, top),
+            path: path.clone(),
+        };
+        if let Some(workspace) = self.persistence.borrow_mut().workspace_mut() {
+            workspace.remember(position);
+            workspace.open_note = Some(path);
+        }
+    }
+
+    /// Places the cursor and scrolls where the user left `path` last time, then
+    /// shows the note once it is laid out (see `show_when_settled`).
+    fn restore_position(&self, path: &NotePath, text: &str) {
+        let position = path.as_path().to_str().and_then(|path| {
+            let persistence = self.persistence.borrow();
+            persistence.workspace()?.position(path).cloned()
+        });
+        let (cursor, top) = match position {
+            Some(position) => (
+                workspace::byte_to_char(text, position.cursor),
+                workspace::byte_to_char(text, position.top),
+            ),
+            None => (0, 0),
+        };
+        self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
+        let top = self.buffer.iter_at_offset(top);
+        let mark = match self.buffer.mark(RESTORE_TOP_MARK) {
+            Some(mark) => {
+                self.buffer.move_mark(&mark, &top);
+                mark
+            }
+            None => self.buffer.create_mark(Some(RESTORE_TOP_MARK), &top, true),
+        };
+        // Not `scroll_to_mark`: GTK animates that once the editor is visible, and
+        // the cover would wait for the animation. `show_when_settled` sets the
+        // scroll position directly.
+        self.show_when_settled(mark);
+    }
+
+    /// Call before loading another note. GTK lays out new text, performs the
+    /// queued scroll and the checkboxes are placed only over the next frames, so
+    /// the new note would first show at the top, then jump, with checkboxes
+    /// blinking. Instead, a still image of the editor as it is now covers it until
+    /// `show_when_settled` removes it: the view goes from the old note straight to
+    /// the new one, in place. Before the editor has been drawn at its size
+    /// (startup) there is nothing to show, so it is made transparent instead.
+    fn cover_editor(&self) {
+        if self.cover.is_visible() || self.editor.opacity() == 0.0 {
+            return; // Still covered from a note loaded a moment ago.
+        }
+        if self.editor_scroll.is_mapped() && self.editor_scroll.width() > 0 {
+            let image = gtk::WidgetPaintable::new(Some(&self.editor_scroll)).current_image();
+            self.cover.set_paintable(Some(&image));
+            self.cover.set_visible(true);
+        } else {
+            self.editor.set_opacity(0.0);
+        }
+    }
+
+    /// Scrolls the newly loaded note so `top` is the first visible line, and
+    /// removes the cover (`cover_editor`) once it has settled. Checked once per
+    /// frame (tick callbacks run while the editor is mapped), because GTK measures
+    /// the new text only after the first frame. Each frame, the scroll position is
+    /// set directly to where `top` now is (clamped to what can be scrolled), not
+    /// with `scroll_to_mark`, which animates. The note has settled when:
+    /// - the view is at that position,
+    /// - `top`'s position in the view has not changed since the previous frame,
+    ///   and
+    /// - no checkbox move is pending.
+    ///
+    /// After a bounded number of frames it is uncovered regardless.
+    fn show_when_settled(&self, top: gtk::TextMark) {
+        const FIRST_SHOW_TICK: u32 = 2;
+        const STABLE_TICKS: u32 = 1;
+        const LAST_SHOW_TICK: u32 = 20; // About 0.33 s at 60 Hz.
+        let generation = self.load_generation.get().wrapping_add(1);
+        self.load_generation.set(generation);
+        let current = Rc::clone(&self.load_generation);
+        let cover = self.cover.clone();
+        let overlays_settled = self.highlighter.overlays_settled_probe();
+        let started = std::time::Instant::now();
+        let ticks = Cell::new(0u32);
+        let last_offset = Cell::new(f64::NAN);
+        let stable = Cell::new(0u32);
+        let _ = self.editor.add_tick_callback(move |editor, _| {
+            if current.get() != generation {
+                // A newer note was loaded; its own callback uncovers the editor.
+                return glib::ControlFlow::Break;
+            }
+            ticks.set(ticks.get() + 1);
+            let tick = ticks.get();
+            let Some(adjustment) = editor.vadjustment() else {
+                return glib::ControlFlow::Continue;
+            };
+            let top_iter = editor.buffer().iter_at_mark(&top);
+            let line_y = f64::from(editor.line_yrange(&top_iter).0);
+            let target = line_y.clamp(0.0, (adjustment.upper() - adjustment.page_size()).max(0.0));
+            if (adjustment.value() - target).abs() >= 0.5 {
+                adjustment.set_value(target);
+            }
+            let value = adjustment.value();
+            let arrived = (value - target).abs() < 0.5;
+            // Where `top` is drawn relative to the top of the view.
+            let offset = line_y - value;
+            if (offset - last_offset.get()).abs() < 0.5 {
+                stable.set(stable.get() + 1);
+            } else {
+                stable.set(0);
+                last_offset.set(offset);
+            }
+            profile::note(|| {
+                format!(
+                    "  frame {tick}: value={value:.0} target={target:.0} upper={:.0} page={:.0} \
+                     top_offset={offset:.0} arrived={arrived} overlays_settled={}",
+                    adjustment.upper(),
+                    adjustment.page_size(),
+                    overlays_settled(),
+                )
+            });
+            let settled =
+                tick >= FIRST_SHOW_TICK && arrived && stable.get() >= STABLE_TICKS && overlays_settled();
+            if settled || tick >= LAST_SHOW_TICK {
+                profile::note(|| {
+                    format!(
+                        "uncovered after {tick} frames, {:.1} ms",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    )
+                });
+                editor.set_opacity(1.0);
+                cover.set_visible(false);
+                cover.set_paintable(None::<&gtk::gdk::Paintable>);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// Writes the state a short while after the last change, so scrolling or
+    /// moving the cursor does not write a file each time.
+    fn schedule_state_save(self: &Rc<Self>) {
+        if self.state_save_pending.replace(true) {
+            return;
+        }
+        let ui = Rc::clone(self);
+        glib::timeout_add_local_once(STATE_SAVE_DELAY, move || {
+            ui.state_save_pending.set(false);
+            ui.save_state();
+        });
+    }
+
+    /// Records the open note's position and writes all state now.
+    fn save_state(&self) {
+        self.record_position();
+        self.persistence.borrow().save();
+    }
+
+    /// Records the window's size for the next launch. Its unmaximized size is kept
+    /// while maximized; nothing is recorded while fullscreen.
+    fn record_window(&self) {
+        if self.window.is_fullscreen() {
+            return;
+        }
+        let (width, height) = self.window.default_size();
+        let maximized = self.window.is_maximized();
+        let sidebar_width = self.paned.position();
+        let mut persistence = self.persistence.borrow_mut();
+        let window = &mut persistence.app_mut().window;
+        if !maximized {
+            window.width = width;
+            window.height = height;
+        }
+        window.maximized = maximized;
+        window.sidebar_width = sidebar_width;
     }
 
     fn mark_dirty(&self) {
@@ -433,18 +687,15 @@ impl Ui {
     }
 
     fn close_requested(&self) -> glib::Propagation {
-        if self.save_current() {
-            return glib::Propagation::Proceed;
+        // A second close after the warning discards the unsaved edits.
+        if !self.save_current() && !self.state.borrow().discard_on_close {
+            self.state.borrow_mut().discard_on_close = true;
+            self.toast("Unsaved edits could not be saved. Close again to discard them.");
+            return glib::Propagation::Stop;
         }
-        {
-            let mut state = self.state.borrow_mut();
-            if state.discard_on_close {
-                return glib::Propagation::Proceed;
-            }
-            state.discard_on_close = true;
-        }
-        self.toast("Unsaved edits could not be saved. Close again to discard them.");
-        glib::Propagation::Stop
+        self.record_window();
+        self.save_state();
+        glib::Propagation::Proceed
     }
 
     fn choose_vault(self: &Rc<Self>) {
@@ -500,6 +751,14 @@ impl Ui {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| vault.root().display().to_string());
 
+        // Keep where the user was in the previous vault, then switch workspaces.
+        self.save_state();
+        let (source_mode, open_note) = {
+            let mut persistence = self.persistence.borrow_mut();
+            let workspace = persistence.open_vault(vault.root());
+            (workspace.source_mode, workspace.open_note.clone())
+        };
+
         {
             let mut state = self.state.borrow_mut();
             state.vault = Some(vault);
@@ -519,6 +778,17 @@ impl Ui {
         }
         self.set_note_list(notes);
         self.window.set_title(Some(&format!("{title} — Vibemata Notes")));
+        self.set_source_mode(source_mode);
+        // Selecting the row opens the note; a note that no longer exists is skipped.
+        // Then type straight into it: the restored cursor is only drawn, and arrow
+        // keys only move it, while the editor has focus (not the note list).
+        if let Some(note) = open_note.and_then(|note| NotePath::new(note).ok()) {
+            self.reselect(Some(&note));
+            if self.state.borrow().open.as_ref().is_some_and(|open| open.path == note) {
+                self.editor.grab_focus();
+            }
+        }
+        self.persistence.borrow().save();
 
         // Ends when the watcher is dropped (e.g. another vault is opened).
         let ui = Rc::clone(self);
@@ -715,7 +985,7 @@ impl Ui {
         }
     }
 
-    fn select_note(&self, index: i32) {
+    fn select_note(self: &Rc<Self>, index: i32) {
         let Ok(index) = usize::try_from(index) else { return };
         let (vault, path, previous) = {
             let state = self.state.borrow();
@@ -739,11 +1009,16 @@ impl Ui {
             }
         };
 
-        self.replace_text(&note.text);
-        self.buffer.place_cursor(&self.buffer.start_iter());
+        profile::note(|| format!("open {path}: {} bytes", note.text.len()));
+        // Keep where the user was in the note being left.
+        profile::time("record previous position", || self.record_position());
+        profile::time("cover editor", || self.cover_editor());
+        profile::time("replace text (set + style)", || self.replace_text(&note.text));
+        profile::time("restore position", || self.restore_position(&path, &note.text));
         self.state.borrow_mut().open = Some(OpenNote { path, version: note.version });
         self.mark_saved(note.version);
         self.editor.set_sensitive(true);
+        self.schedule_state_save();
     }
 
     /// Moves the sidebar selection to `path`, or clears it.

@@ -12,7 +12,10 @@ Vaults are ordinary Markdown folders that users also edit with other apps (Obsid
 1. **All information about a note lives in the note**: its front matter and body. No tags, aliases, IDs or links exist only in a hidden database. The test: deleting `.vibemata/` loses nothing except vault-level settings.
 2. **`.vibemata/` in the vault root holds only small, portable vault settings** (format version, link style, attachment folder) and is safe to sync. It is created only when the user changes a vault setting. **Opening a vault never modifies it.**
 3. **Per-device state lives outside the vault:**
-   - Linux: rebuildable caches (search index, link graph, embeddings) go in `$XDG_CACHE_HOME/vibemata/<vault-key>/`. State that cannot be rebuilt (chat history, window layout) goes in `$XDG_DATA_HOME/vibemata/<vault-key>/`.
+   - Linux:
+     - Rebuildable caches (search index, link graph, embeddings) go in `$XDG_CACHE_HOME/vibemata/<vault-key>/`.
+     - Data that cannot be rebuilt (chat history) goes in `$XDG_DATA_HOME/vibemata/<vault-key>/`.
+     - Workspace and window state go in `$XDG_STATE_HOME/vibemata/` (ADR-0008).
    - Android: app-private storage.
    - `<vault-key>` is derived from the vault's canonical path. Moving the vault triggers a re-index.
 4. **Hidden entries (names starting with `.`) are ignored everywhere.** This includes other apps' folders (`.obsidian/`, `.trash/`, `.stfolder`, `.stversions`), which are never read or modified.

@@ -17,9 +17,14 @@ use gtk::{gdk, glib};
 use gtk::prelude::*;
 
 /// Adwaita's check indicator is sized for forms; shrink it to about one line of
-/// body text so it fits over the `[ ]` it replaces.
+/// body text so it fits over the `[ ]` it replaces. Transitions are off: the
+/// pooled checkboxes are reused across notes, so switching notes changes their
+/// state, and Adwaita's animation of that change showed as blinking.
 const CSS: &str = "
 checkbutton.task-checkbox { padding: 0; margin: 0; min-width: 0; min-height: 0; }
+checkbutton.task-checkbox, checkbutton.task-checkbox > check {
+    transition: none; animation: none;
+}
 checkbutton.task-checkbox > check {
     min-width: 12px; min-height: 12px; margin: 0; padding: 0;
     -gtk-icon-size: 10px; border-radius: 3px;
@@ -41,18 +46,29 @@ pub struct Overlays {
     shared: Rc<Shared>,
 }
 
+/// A checkbox to draw: over `cover`; clicking toggles `marker`.
+#[derive(Clone)]
+struct Task {
+    cover: Range<i32>,
+    marker: Range<i32>,
+    checked: bool,
+}
+
+/// Widgets exist only for overlays in the visible area plus one screen above and
+/// below (the "window"), so a long note does not create a widget per task or
+/// make GTK lay out every line to place them. Scrolling moves the window.
 struct Shared {
     editor: gtk::TextView,
     /// Pools of widgets, never removed: removing an overlay from a text view
-    /// left it on screen. Widget `i` shows the `i`-th overlay of its kind; the
+    /// left it on screen. The first ones show the overlays in the window; the
     /// rest are hidden.
     checkboxes: RefCell<Vec<gtk::CheckButton>>,
     bullets: RefCell<Vec<gtk::Label>>,
-    /// For the visible `checkboxes`: the covered range and the task marker.
-    /// For the visible `bullets`: the covered bullet. In order.
-    checkbox_covers: RefCell<Vec<Range<i32>>>,
-    checkbox_markers: RefCell<Vec<Range<i32>>>,
+    /// All overlays of the note, inside the window or not.
+    tasks: RefCell<Vec<Task>>,
     bullet_markers: RefCell<Vec<Range<i32>>>,
+    /// The task marker of each shown checkbox, in pool order.
+    shown_markers: RefCell<Vec<Range<i32>>>,
     reposition_pending: Cell<bool>,
 }
 
@@ -69,16 +85,22 @@ impl Overlays {
             editor: editor.clone(),
             checkboxes: RefCell::default(),
             bullets: RefCell::default(),
-            checkbox_covers: RefCell::default(),
-            checkbox_markers: RefCell::default(),
+            tasks: RefCell::default(),
             bullet_markers: RefCell::default(),
+            shown_markers: RefCell::default(),
             reposition_pending: Cell::new(false),
         });
         // Line heights change after layout (new text, wrapping on resize): the
-        // total height changes with them, so follow it.
+        // total height changes with them, so follow it. Scrolling moves the window.
         if let Some(adjustment) = editor.vadjustment() {
             let weak = Rc::downgrade(&shared);
             adjustment.connect_changed(move |_| {
+                if let Some(shared) = weak.upgrade() {
+                    Shared::schedule_reposition(&shared);
+                }
+            });
+            let weak = Rc::downgrade(&shared);
+            adjustment.connect_value_changed(move |_| {
                 if let Some(shared) = weak.upgrade() {
                     Shared::schedule_reposition(&shared);
                 }
@@ -102,62 +124,34 @@ impl Overlays {
         Self { shared }
     }
 
-    /// Shows exactly `overlays`, reusing pooled widgets and hiding the rest.
+    /// A check, usable later, for whether no move of the widgets is pending.
+    pub fn settled_probe(&self) -> impl Fn() -> bool + 'static {
+        let shared = Rc::clone(&self.shared);
+        move || !shared.reposition_pending.get()
+    }
+
+    /// Shows exactly `overlays` (those in the window), reusing pooled widgets.
     pub fn set(&self, overlays: &[Overlay]) {
-        let shared = &self.shared;
-        let mut checkbox_covers = Vec::new();
-        let mut checkbox_markers = Vec::new();
-        let mut checked = Vec::new();
+        let mut tasks = Vec::new();
         let mut bullet_markers = Vec::new();
         for overlay in overlays {
             match overlay {
-                Overlay::Checkbox { cover, marker, checked: c } => {
-                    checkbox_covers.push(cover.clone());
-                    checkbox_markers.push(marker.clone());
-                    checked.push(*c);
+                Overlay::Checkbox { cover, marker, checked } => {
+                    tasks.push(Task { cover: cover.clone(), marker: marker.clone(), checked: *checked });
                 }
                 Overlay::Bullet { marker } => bullet_markers.push(marker.clone()),
             }
         }
-
-        let mut checkboxes = shared.checkboxes.take();
-        while checkboxes.len() < checkbox_markers.len() {
-            checkboxes.push(Shared::new_checkbox(shared));
-        }
-        for (i, checkbox) in checkboxes.iter().enumerate() {
-            match checked.get(i) {
-                Some(&checked) => {
-                    checkbox.set_active(checked);
-                    checkbox.set_visible(true);
-                }
-                None => checkbox.set_visible(false),
-            }
-        }
-
-        let mut bullets = shared.bullets.take();
-        while bullets.len() < bullet_markers.len() {
-            let bullet = gtk::Label::new(Some("•"));
-            bullet.add_css_class("list-bullet");
-            shared.editor.add_overlay(&bullet, 0, 0);
-            bullets.push(bullet);
-        }
-        for (i, bullet) in bullets.iter().enumerate() {
-            bullet.set_visible(i < bullet_markers.len());
-        }
-
-        shared.checkboxes.replace(checkboxes);
-        shared.bullets.replace(bullets);
-        shared.checkbox_covers.replace(checkbox_covers);
-        shared.checkbox_markers.replace(checkbox_markers);
-        shared.bullet_markers.replace(bullet_markers);
+        self.shared.tasks.replace(tasks);
+        self.shared.bullet_markers.replace(bullet_markers);
         // Place them now (right for unchanged lines), and again after layout.
-        shared.reposition();
-        Shared::schedule_reposition(shared);
+        self.shared.reposition();
+        Shared::schedule_reposition(&self.shared);
     }
 }
 
 impl Shared {
-    fn new_checkbox(shared: &Rc<Self>) -> gtk::CheckButton {
+    fn new_checkbox(&self) -> gtk::CheckButton {
         // Drawn only; clicks are handled by the gesture set up in `Overlays::new`.
         let checkbox = gtk::CheckButton::builder()
             .focus_on_click(false)
@@ -165,16 +159,23 @@ impl Shared {
             .can_target(false)
             .build();
         checkbox.add_css_class("task-checkbox");
-        shared.editor.add_overlay(&checkbox, 0, 0);
+        self.editor.add_overlay(&checkbox, 0, 0);
         checkbox
     }
 
-    /// The task marker under a visible checkbox at (`x`, `y`) in `widget`'s
+    fn new_bullet(&self) -> gtk::Label {
+        let bullet = gtk::Label::new(Some("•"));
+        bullet.add_css_class("list-bullet");
+        self.editor.add_overlay(&bullet, 0, 0);
+        bullet
+    }
+
+    /// The task marker under a shown checkbox at (`x`, `y`) in `widget`'s
     /// coordinates, if any.
     #[allow(deprecated)] // `translate_coordinates`: its replacement needs GTK 4.12.
     fn checkbox_marker_at(&self, widget: &gtk::Widget, x: f64, y: f64) -> Option<Range<i32>> {
         let checkboxes = self.checkboxes.borrow().clone();
-        let markers = self.checkbox_markers.borrow().clone();
+        let markers = self.shown_markers.borrow().clone();
         checkboxes.iter().zip(markers).find_map(|(checkbox, marker)| {
             let (cx, cy) = widget.translate_coordinates(checkbox, x, y)?;
             (checkbox.is_visible() && checkbox.contains(cx, cy)).then_some(marker)
@@ -200,19 +201,67 @@ impl Shared {
         });
     }
 
-    /// Centres each widget over its marker.
+    /// Character range from one screen above the view to one screen below it.
+    fn window(&self) -> (i32, i32) {
+        let Some(adjustment) = self.editor.vadjustment() else { return (0, i32::MAX) };
+        let (value, page) = (adjustment.value(), adjustment.page_size().max(1.0));
+        let start = self.editor.line_at_y((value - page).max(0.0) as i32).0.offset();
+        let mut end = self.editor.line_at_y((value + 2.0 * page) as i32).0;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        (start, end.offset())
+    }
+
+    /// Shows a widget, centred over its marker, for each overlay in the window,
+    /// and hides the unused pooled widgets.
     fn reposition(&self) {
-        // Cloned, so nothing is borrowed while GTK lays out text.
-        let checkboxes = self.checkboxes.borrow().clone();
-        let bullets = self.bullets.borrow().clone();
-        let checkbox_covers = self.checkbox_covers.borrow().clone();
-        let bullet_markers = self.bullet_markers.borrow().clone();
-        for (widget, marker) in checkboxes.iter().zip(&checkbox_covers) {
-            self.place(widget.upcast_ref(), marker);
+        let started = std::time::Instant::now();
+        let (from, to) = self.window();
+        let in_window = |range: &Range<i32>| range.end >= from && range.start <= to;
+        let tasks: Vec<Task> = self.tasks.borrow().iter().filter(|task| in_window(&task.cover)).cloned().collect();
+        let bullet_markers: Vec<Range<i32>> =
+            self.bullet_markers.borrow().iter().filter(|marker| in_window(marker)).cloned().collect();
+
+        // Taken out, so nothing is borrowed while GTK lays out text.
+        let mut checkboxes = self.checkboxes.take();
+        while checkboxes.len() < tasks.len() {
+            checkboxes.push(self.new_checkbox());
         }
-        for (widget, marker) in bullets.iter().zip(&bullet_markers) {
-            self.place(widget.upcast_ref(), marker);
+        for (i, checkbox) in checkboxes.iter().enumerate() {
+            match tasks.get(i) {
+                Some(task) => {
+                    checkbox.set_active(task.checked);
+                    self.place(checkbox.upcast_ref(), &task.cover);
+                    checkbox.set_visible(true);
+                }
+                None => checkbox.set_visible(false),
+            }
         }
+        let mut bullets = self.bullets.take();
+        while bullets.len() < bullet_markers.len() {
+            bullets.push(self.new_bullet());
+        }
+        for (i, bullet) in bullets.iter().enumerate() {
+            match bullet_markers.get(i) {
+                Some(marker) => {
+                    self.place(bullet.upcast_ref(), marker);
+                    bullet.set_visible(true);
+                }
+                None => bullet.set_visible(false),
+            }
+        }
+        self.checkboxes.replace(checkboxes);
+        self.bullets.replace(bullets);
+        crate::profile::note(|| {
+            format!(
+                "      place {} checkboxes, {} bullets: {:.1} ms",
+                tasks.len(),
+                bullet_markers.len(),
+                started.elapsed().as_secs_f64() * 1000.0
+            )
+        });
+        self.shown_markers.replace(tasks.into_iter().map(|task| task.marker).collect());
     }
 
     fn place(&self, widget: &gtk::Widget, marker: &Range<i32>) {

@@ -295,6 +295,11 @@ impl Highlighter {
         ])
     }
 
+    /// A check for whether all checkbox and bullet moves have been carried out.
+    pub fn overlays_settled_probe(&self) -> impl Fn() -> bool + 'static {
+        self.overlays.settled_probe()
+    }
+
     /// Switches between live preview (markup hidden away from the cursor) and source.
     pub fn set_live(&self, buffer: &gtk::TextBuffer, live: bool) {
         self.live.set(live);
@@ -362,7 +367,7 @@ impl Highlighter {
             .collect();
         self.concealed.replace(concealed);
         self.shown.replace(shown);
-        self.overlays.set(&overlays);
+        crate::profile::time("    overlays", || self.overlays.set(&overlays));
     }
 
     /// Re-parses the whole buffer and replaces all style tags, including concealed
@@ -371,10 +376,13 @@ impl Highlighter {
     pub fn apply(&self, buffer: &gtk::TextBuffer) {
         let (start, end) = buffer.bounds();
         let text = buffer.text(&start, &end, true);
-        let spans = markdown::highlight(&text);
-        for tag in self.all_tags() {
-            buffer.remove_tag(tag, &start, &end);
-        }
+        let spans = crate::profile::time("  parse", || markdown::highlight(&text));
+        crate::profile::time("  remove tags", || {
+            for tag in self.all_tags() {
+                buffer.remove_tag(tag, &start, &end);
+            }
+        });
+        let tagging = std::time::Instant::now();
         let mut concealed = Vec::new();
         for span in char_spans(&text, &spans) {
             let style = span.style;
@@ -393,8 +401,11 @@ impl Highlighter {
             };
             concealed.push(Concealed { range, element: span.element, kind });
         }
+        crate::profile::note(|| {
+            format!("  apply {} spans: {:.1} ms", spans.len(), tagging.elapsed().as_secs_f64() * 1000.0)
+        });
         self.concealed.replace(concealed);
-        self.update_hidden(buffer, true);
+        crate::profile::time("  conceal + overlays", || self.update_hidden(buffer, true));
     }
 }
 
