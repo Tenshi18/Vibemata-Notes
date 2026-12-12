@@ -99,6 +99,15 @@ impl Overlays {
                     Shared::schedule_reposition(&shared);
                 }
             });
+            // At startup the text is laid out before the view has its height, and
+            // the height alone can change later without `changed`. Nothing is
+            // placed until then.
+            let weak = Rc::downgrade(&shared);
+            adjustment.connect_page_size_notify(move |_| {
+                if let Some(shared) = weak.upgrade() {
+                    Shared::schedule_reposition(&shared);
+                }
+            });
             let weak = Rc::downgrade(&shared);
             adjustment.connect_value_changed(move |_| {
                 if let Some(shared) = weak.upgrade() {
@@ -201,6 +210,12 @@ impl Shared {
         });
     }
 
+    /// Whether the view has its size yet. Before that (at startup), positions are
+    /// wrong, and widgets placed then were not drawn until hidden and shown again.
+    fn laid_out(&self) -> bool {
+        self.editor.width() > 0 && self.editor.vadjustment().is_some_and(|adjustment| adjustment.page_size() > 0.0)
+    }
+
     /// Character range from one screen above the view to one screen below it.
     fn window(&self) -> (i32, i32) {
         let Some(adjustment) = self.editor.vadjustment() else { return (0, i32::MAX) };
@@ -215,7 +230,13 @@ impl Shared {
 
     /// Shows a widget, centred over its marker, for each overlay in the window,
     /// and hides the unused pooled widgets.
+    /// Nothing is placed before the view has its size; its height changing
+    /// schedules this again (see `Overlays::new`).
     fn reposition(&self) {
+        if !self.laid_out() {
+            crate::profile::note(|| "      place nothing: view not laid out yet".to_string());
+            return;
+        }
         let started = std::time::Instant::now();
         let (from, to) = self.window();
         let in_window = |range: &Range<i32>| range.end >= from && range.start <= to;
@@ -232,7 +253,10 @@ impl Shared {
             match tasks.get(i) {
                 Some(task) => {
                     checkbox.set_active(task.checked);
-                    self.place(checkbox.upcast_ref(), &task.cover);
+                    // Centred over the whole cover, but vertically on the character
+                    // after `]`: the bullet and marker under it are shrunk and sit
+                    // low in the line.
+                    self.place(checkbox.upcast_ref(), &task.cover, task.marker.end);
                     checkbox.set_visible(true);
                 }
                 None => checkbox.set_visible(false),
@@ -245,7 +269,7 @@ impl Shared {
         for (i, bullet) in bullets.iter().enumerate() {
             match bullet_markers.get(i) {
                 Some(marker) => {
-                    self.place(bullet.upcast_ref(), marker);
+                    self.place(bullet.upcast_ref(), marker, marker.start);
                     bullet.set_visible(true);
                 }
                 None => bullet.set_visible(false),
@@ -254,27 +278,38 @@ impl Shared {
         self.checkboxes.replace(checkboxes);
         self.bullets.replace(bullets);
         crate::profile::note(|| {
+            let adjustment = self.editor.vadjustment();
             format!(
-                "      place {} checkboxes, {} bullets: {:.1} ms",
+                "      place {} checkboxes, {} bullets (of {}, {}) in chars {from}..{to}: {:.1} ms \
+                 [mapped={} width={} page={:.0} upper={:.0}]",
                 tasks.len(),
                 bullet_markers.len(),
-                started.elapsed().as_secs_f64() * 1000.0
+                self.tasks.borrow().len(),
+                self.bullet_markers.borrow().len(),
+                started.elapsed().as_secs_f64() * 1000.0,
+                self.editor.is_mapped(),
+                self.editor.width(),
+                adjustment.as_ref().map_or(-1.0, gtk::Adjustment::page_size),
+                adjustment.as_ref().map_or(-1.0, gtk::Adjustment::upper),
             )
         });
         self.shown_markers.replace(tasks.into_iter().map(|task| task.marker).collect());
     }
 
-    fn place(&self, widget: &gtk::Widget, marker: &Range<i32>) {
+    /// Centres `widget` horizontally over `range` and vertically on the
+    /// character at `vertical`.
+    fn place(&self, widget: &gtk::Widget, range: &Range<i32>, vertical: i32) {
         let buffer = self.editor.buffer();
-        let start = self.editor.iter_location(&buffer.iter_at_offset(marker.start));
-        let end = self.editor.iter_location(&buffer.iter_at_offset(marker.end));
+        let start = self.editor.iter_location(&buffer.iter_at_offset(range.start));
+        let end = self.editor.iter_location(&buffer.iter_at_offset(range.end));
+        let line = self.editor.iter_location(&buffer.iter_at_offset(vertical));
         let (_, width, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
         let (_, height, _, _) = widget.measure(gtk::Orientation::Vertical, -1);
-        let marker_width = if end.y() == start.y() { end.x() - start.x() } else { width };
+        let range_width = if end.y() == start.y() { end.x() - start.x() } else { width };
         self.editor.move_overlay(
             widget,
-            start.x() + (marker_width - width) / 2,
-            start.y() + (start.height() - height) / 2,
+            start.x() + (range_width - width) / 2,
+            line.y() + (line.height() - height) / 2,
         );
     }
 }

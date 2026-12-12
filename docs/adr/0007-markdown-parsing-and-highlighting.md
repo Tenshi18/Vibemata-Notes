@@ -36,10 +36,10 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
 
     **Task markers** are drawn as checkboxes:
     - The bullet and marker together (`- [ ]`) are painted in the view's background colour, so they keep their space but cannot be seen. A transparent colour does not work: GTK draws alpha 0 as opaque, and a tiny alpha stopped all text from being drawn.
-    - A `GtkCheckButton` is placed over it as a text-view overlay and repositioned after layout.
+    - A `GtkCheckButton` is placed over it as a text-view overlay and repositioned after layout. They are also repositioned when the view's height changes: at startup the text is laid out before the view has its height. Nothing is placed before the view has a width and a height; checkboxes placed then were not drawn, and without the height trigger they stayed hidden until another note was opened.
     - Clicking the checkbox rewrites the character between the brackets as one undoable edit. The checkbox takes no input itself. Otherwise the text view takes the press first, moves the cursor into the marker and reveals the source. Instead, a click gesture in the capture phase on the editor's scrolled window handles presses on checkboxes before the text view sees them.
     - The text after a checked task, to the end of its line, is struck through.
-    - The checkbox is centred over the whole `- [ ]`. The `- ` is not made invisible, because GTK reported the position of text after invisible text on the same line as if the invisible text were still there, which put the checkbox about one `- ` too far right.
+    - The checkbox is centred over the whole `- [ ]`. The `- ` is not made invisible, because GTK reported the position of text after invisible text on the same line as if the invisible text were still there, which put the checkbox about one `- ` too far right. Instead, the `- ` is shrunk to almost no width (`scale` 0.01), and the `[ ]` uses regular monospace at 75 % size instead of bold, so task text starts close to bullet text. Monospace keeps `[ ]` and `[x]` equally wide, so checking a task does not shift its text.
     - Unlike other syntax, it stays a checkbox wherever the cursor is. It is toggled by clicking and edited in source mode. Showing the raw `- [x]` while the cursor touched it, for example right after typing the `x`, looked broken.
     - On a checked task, only the task text is struck through, not the whitespace around it.
 
