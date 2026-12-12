@@ -4,14 +4,18 @@
 //! to a `GtkTextTag` and applies the tags to the buffer. In live preview, syntax
 //! punctuation ([`Style::Markup`]) is made invisible except where the cursor or
 //! selection touches its element, so the text reads as rendered but stays editable.
+//! Task markers and bullets are made transparent instead and covered by
+//! checkboxes and `•` ([`crate::overlays`]).
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use gtk::gdk::RGBA;
-use gtk::pango;
+use gtk::{glib, pango};
 use gtk::prelude::*;
 use vibemata_core::markdown::{self, Span, Style};
+
+use crate::overlays::{Overlay, Overlays};
 
 /// Heading sizes relative to body text, for levels 1 to 6.
 const HEADING_SCALES: [f64; 6] = [1.6, 1.4, 1.25, 1.1, 1.0, 1.0];
@@ -34,26 +38,49 @@ pub struct Highlighter {
     html: gtk::TextTag,
     rule: gtk::TextTag,
     task_marker: gtk::TextTag,
+    completed: gtk::TextTag,
     hashtag: gtk::TextTag,
     list_marker: gtk::TextTag,
     markup: gtk::TextTag,
-    /// Hides markup in live preview. Highest priority.
+    /// Hides markup in live preview.
     hidden: gtk::TextTag,
+    /// Paints task markers and bullets in the background colour under their
+    /// overlays. Highest priority.
+    ghost: gtk::TextTag,
+    editor: gtk::TextView,
+    overlays: Overlays,
     live: Cell<bool>,
-    /// All markup from the last parse, in character offsets.
-    markup_spans: RefCell<Vec<Markup>>,
-    /// Which entries of `markup_spans` are currently shown; empty after a re-parse.
+    /// All concealable syntax from the last parse, in character offsets.
+    concealed: RefCell<Vec<Concealed>>,
+    /// Which entries of `concealed` are currently shown as source; empty after a
+    /// re-parse.
     shown: RefCell<Vec<bool>>,
 }
 
-/// A piece of syntax and the element whose contact with the cursor reveals it.
-struct Markup {
+/// Syntax that live preview conceals unless the cursor or selection touches its
+/// element.
+struct Concealed {
     range: Range<i32>,
     element: Range<i32>,
+    kind: Conceal,
+}
+
+enum Conceal {
+    /// Markup: made invisible.
+    Hide,
+    /// A bullet and task marker (`- [ ]`, the concealed range): painted in the
+    /// background colour and covered by a checkbox. Nothing before it on the line
+    /// is invisible, so GTK reports its position correctly; text after invisible
+    /// text on a line was reported as if the invisible text were still there.
+    Checkbox { checked: bool, marker: Range<i32> },
+    /// A bullet: made transparent and covered by `•`.
+    Bullet,
 }
 
 /// Colours for light or dark style; all other tag properties do not depend on it.
 struct Palette {
+    /// Adwaita's view background, used if the theme does not name its own.
+    background: RGBA,
     dim: RGBA,
     link: RGBA,
     tag: RGBA,
@@ -66,6 +93,7 @@ impl Palette {
         // Adwaita palette: blue 3 / purple 3 / green 4 on light, lighter shades on dark.
         if dark {
             Self {
+                background: rgb(0x1d, 0x1d, 0x20),
                 dim: RGBA::new(1.0, 1.0, 1.0, 0.45),
                 link: rgb(0x78, 0xae, 0xed),
                 tag: rgb(0xdc, 0x8a, 0xdd),
@@ -74,6 +102,7 @@ impl Palette {
             }
         } else {
             Self {
+                background: rgb(0xff, 0xff, 0xff),
                 dim: RGBA::new(0.0, 0.0, 0.0, 0.45),
                 link: rgb(0x1c, 0x71, 0xd8),
                 tag: rgb(0x91, 0x41, 0xac),
@@ -82,6 +111,12 @@ impl Palette {
             }
         }
     }
+}
+
+/// The theme's view background colour (`view_bg_color` in Adwaita).
+#[allow(deprecated)] // GTK 4.10 deprecated named-colour lookup without a replacement.
+fn view_background(editor: &gtk::TextView) -> Option<RGBA> {
+    editor.style_context().lookup_color("view_bg_color")
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> RGBA {
@@ -93,9 +128,11 @@ fn monospace() -> gtk::TextTag {
 }
 
 impl Highlighter {
-    /// Creates the tags in `buffer`'s tag table. Tags created later take priority,
-    /// so markup dimming wins over link colour, and inline code over its paragraph.
-    pub fn new(buffer: &gtk::TextBuffer, dark: bool, live: bool) -> Self {
+    /// Creates the tags in the editor buffer's tag table. Tags created later take
+    /// priority, so markup dimming wins over link colour, and inline code over its
+    /// paragraph.
+    pub fn new(editor: &gtk::TextView, dark: bool, live: bool) -> Self {
+        let buffer = editor.buffer();
         let block_quote = gtk::TextTag::builder()
             .left_margin(44)
             .style(pango::Style::Italic)
@@ -117,9 +154,14 @@ impl Highlighter {
         let code = monospace();
         let rule = gtk::TextTag::new(None);
         let task_marker = gtk::TextTag::builder().family("monospace").weight(700).build();
+        let completed = gtk::TextTag::builder().strikethrough(true).build();
         let list_marker = gtk::TextTag::new(None);
         let markup = gtk::TextTag::new(None);
         let hidden = gtk::TextTag::builder().invisible(true).build();
+        // Painted in the view's background colour (set in `set_dark`). A transparent
+        // colour does not work: GTK draws alpha 0 as opaque, and a tiny alpha
+        // stopped all text from being drawn.
+        let ghost = gtk::TextTag::new(None);
 
         let tag_table = buffer.tag_table();
         for tag in [&block_quote, &table, &code_block, &front_matter, &html]
@@ -136,9 +178,11 @@ impl Highlighter {
                 &code,
                 &rule,
                 &task_marker,
+                &completed,
                 &list_marker,
                 &markup,
                 &hidden,
+                &ghost,
             ])
         {
             tag_table.add(tag);
@@ -160,12 +204,16 @@ impl Highlighter {
             html,
             rule,
             task_marker,
+            completed,
             hashtag,
             list_marker,
             markup,
             hidden,
+            ghost,
+            overlays: Overlays::new(editor),
+            editor: editor.clone(),
             live: Cell::new(live),
-            markup_spans: RefCell::default(),
+            concealed: RefCell::default(),
             shown: RefCell::default(),
         };
         highlighter.set_dark(dark);
@@ -175,7 +223,16 @@ impl Highlighter {
     /// Updates the colours for the light or dark style.
     pub fn set_dark(&self, dark: bool) {
         let palette = Palette::new(dark);
-        for tag in [&self.markup, &self.list_marker, &self.front_matter, &self.html, &self.rule] {
+        self.ghost.set_foreground_rgba(Some(&palette.background));
+        // The theme's own colour is only known once its style sheet has been
+        // reloaded for the new style, which happens after this notification.
+        let (editor, ghost) = (self.editor.clone(), self.ghost.clone());
+        glib::idle_add_local_once(move || {
+            if let Some(background) = view_background(&editor) {
+                ghost.set_foreground_rgba(Some(&background));
+            }
+        });
+        for tag in [&self.markup, &self.list_marker, &self.front_matter, &self.html, &self.rule, &self.completed] {
             tag.set_foreground_rgba(Some(&palette.dim));
         }
         for tag in [&self.link, &self.footnote, &self.task_marker] {
@@ -207,9 +264,10 @@ impl Highlighter {
             Style::FrontMatter => &self.front_matter,
             Style::Html => &self.html,
             Style::Rule => &self.rule,
-            Style::TaskMarker => &self.task_marker,
+            Style::TaskMarker { .. } => &self.task_marker,
+            Style::CompletedTask => &self.completed,
             Style::Tag => &self.hashtag,
-            Style::ListMarker => &self.list_marker,
+            Style::ListMarker | Style::Bullet => &self.list_marker,
             Style::Markup => &self.markup,
         }
     }
@@ -230,6 +288,7 @@ impl Highlighter {
             &self.html,
             &self.rule,
             &self.task_marker,
+            &self.completed,
             &self.hashtag,
             &self.list_marker,
             &self.markup,
@@ -242,46 +301,73 @@ impl Highlighter {
         self.update_hidden(buffer, true);
     }
 
-    /// Hides each piece of markup whose element the cursor or selection does not
-    /// touch, or shows all of it in source mode. Only markup whose visibility
-    /// changed is re-tagged, unless `force` re-tags all of it.
+    /// Conceals each piece of syntax whose element the cursor or selection does
+    /// not touch, or shows all of it in source mode. Only syntax whose visibility
+    /// changed is re-tagged, unless `force` re-tags all of it. Then updates the
+    /// checkboxes and bullets drawn over the text.
     pub fn update_hidden(&self, buffer: &gtk::TextBuffer, force: bool) {
         let live = self.live.get();
         let (from, to) = selection(buffer);
         // Neither is borrowed across the GTK calls below.
-        let markup = self.markup_spans.take();
+        let concealed = self.concealed.take();
         let previous = self.shown.take();
-        let shown: Vec<bool> = markup
+        let shown: Vec<bool> = concealed
             .iter()
-            .map(|m| !live || (m.element.start <= to && m.element.end >= from))
+            .map(|c| match c.kind {
+                // Always a checkbox in live preview: toggled by clicking, edited in
+                // source mode. Revealing it under the cursor looked broken.
+                Conceal::Checkbox { .. } => !live,
+                _ => !live || (c.element.start <= to && c.element.end >= from),
+            })
             .collect();
-        let set_hidden = |m: &Markup, hidden: bool| {
-            let (start, end) = (buffer.iter_at_offset(m.range.start), buffer.iter_at_offset(m.range.end));
-            if hidden {
-                buffer.apply_tag(&self.hidden, &start, &end);
+        let set_concealed = |c: &Concealed, conceal: bool| {
+            let tag = match &c.kind {
+                Conceal::Hide => &self.hidden,
+                Conceal::Checkbox { .. } | Conceal::Bullet => &self.ghost,
+            };
+            let (start, end) = (buffer.iter_at_offset(c.range.start), buffer.iter_at_offset(c.range.end));
+            if conceal {
+                buffer.apply_tag(tag, &start, &end);
             } else {
-                buffer.remove_tag(&self.hidden, &start, &end);
+                buffer.remove_tag(tag, &start, &end);
             }
         };
         if force || previous.len() != shown.len() {
             let (start, end) = buffer.bounds();
             buffer.remove_tag(&self.hidden, &start, &end);
-            for (m, _) in markup.iter().zip(&shown).filter(|(_, shown)| !**shown) {
-                set_hidden(m, true);
+            buffer.remove_tag(&self.ghost, &start, &end);
+            for (c, _) in concealed.iter().zip(&shown).filter(|(_, shown)| !**shown) {
+                set_concealed(c, true);
             }
         } else {
-            for ((m, now), before) in markup.iter().zip(&shown).zip(&previous) {
+            for ((c, now), before) in concealed.iter().zip(&shown).zip(&previous) {
                 if now != before {
-                    set_hidden(m, !now);
+                    set_concealed(c, !now);
                 }
             }
         }
-        self.markup_spans.replace(markup);
+        let overlays: Vec<Overlay> = concealed
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| !**shown)
+            .filter_map(|(c, _)| match &c.kind {
+                Conceal::Checkbox { checked, marker } => Some(Overlay::Checkbox {
+                    cover: c.range.clone(),
+                    marker: marker.clone(),
+                    checked: *checked,
+                }),
+                Conceal::Bullet => Some(Overlay::Bullet { marker: c.range.clone() }),
+                Conceal::Hide => None,
+            })
+            .collect();
+        self.concealed.replace(concealed);
         self.shown.replace(shown);
+        self.overlays.set(&overlays);
     }
 
-    /// Re-parses the whole buffer and replaces all style tags, including hidden markup.
-    /// Changes tags only, never text, so it does not emit `changed` or touch undo.
+    /// Re-parses the whole buffer and replaces all style tags, including concealed
+    /// syntax. Changes tags only, never text, so it does not emit `changed` or touch
+    /// undo.
     pub fn apply(&self, buffer: &gtk::TextBuffer) {
         let (start, end) = buffer.bounds();
         let text = buffer.text(&start, &end, true);
@@ -289,7 +375,7 @@ impl Highlighter {
         for tag in self.all_tags() {
             buffer.remove_tag(tag, &start, &end);
         }
-        let mut markup = Vec::new();
+        let mut concealed = Vec::new();
         for span in char_spans(&text, &spans) {
             let style = span.style;
             buffer.apply_tag(
@@ -297,11 +383,17 @@ impl Highlighter {
                 &buffer.iter_at_offset(span.range.start),
                 &buffer.iter_at_offset(span.range.end),
             );
-            if style == Style::Markup {
-                markup.push(Markup { range: span.range, element: span.element });
-            }
+            let (range, kind) = match style {
+                Style::Markup => (span.range, Conceal::Hide),
+                Style::TaskMarker { checked } => {
+                    (span.element.clone(), Conceal::Checkbox { checked, marker: span.range })
+                }
+                Style::Bullet => (span.range, Conceal::Bullet),
+                _ => continue,
+            };
+            concealed.push(Concealed { range, element: span.element, kind });
         }
-        self.markup_spans.replace(markup);
+        self.concealed.replace(concealed);
         self.update_hidden(buffer, true);
     }
 }

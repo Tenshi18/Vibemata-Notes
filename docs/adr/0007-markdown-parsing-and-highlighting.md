@@ -32,7 +32,26 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
     - `#` while the cursor is on the heading;
     - `>` while the cursor is on that quote line.
 
-    The core reports each markup span's element for this. The text reads as rendered but the file is untouched. Hidden characters are still saved, and copying a selection copies its full source, because a selection reveals every element it touches.
+    The core reports each markup span's element for this.
+
+    **Task markers** are drawn as checkboxes:
+    - The bullet and marker together (`- [ ]`) are painted in the view's background colour, so they keep their space but cannot be seen. A transparent colour does not work: GTK draws alpha 0 as opaque, and a tiny alpha stopped all text from being drawn.
+    - A `GtkCheckButton` is placed over it as a text-view overlay and repositioned after layout.
+    - Clicking the checkbox rewrites the character between the brackets as one undoable edit. The checkbox takes no input itself. Otherwise the text view takes the press first, moves the cursor into the marker and reveals the source. Instead, a click gesture in the capture phase on the editor's scrolled window handles presses on checkboxes before the text view sees them.
+    - The text after a checked task, to the end of its line, is struck through.
+    - The checkbox is centred over the whole `- [ ]`. The `- ` is not made invisible, because GTK reported the position of text after invisible text on the same line as if the invisible text were still there, which put the checkbox about one `- ` too far right.
+    - Unlike other syntax, it stays a checkbox wherever the cursor is. It is toggled by clicking and edited in source mode. Showing the raw `- [x]` while the cursor touched it, for example right after typing the `x`, looked broken.
+    - On a checked task, only the task text is struck through, not the whitespace around it.
+
+    **Bullets** (`-`, `*`, `+`) of other list items are painted the same way, and a `•` label is drawn over them in the same way. Numbered items keep their numbers.
+
+    Child anchors were rejected for this, because they would insert characters into the buffer.
+  - **Enter in a list item** starts the next item, as `markdown::list_enter` decides:
+    - the same bullet, or the next number;
+    - an unchecked `[ ]` after a task;
+    - the same indentation.
+
+    Enter on an empty item removes its marker. The decision is in the core, so both clients behave the same. The text reads as rendered but the file is untouched. Hidden characters are still saved, and copying a selection copies its full source, because a selection reveals every element it touches.
   - **Source:** all syntax is visible and dimmed.
 
   Both modes use the same widget and buffer. Switching keeps the cursor, undo history, unsaved edits and scroll position, as Requirements §2 ask.
@@ -53,7 +72,6 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
 
 - Live preview is a step towards the rich editor in Requirements §2 (future), not the whole of it. These parts still show as source:
   - images (alt text only);
-  - task checkboxes;
   - table layout;
   - math rendering;
   - code-block fences;

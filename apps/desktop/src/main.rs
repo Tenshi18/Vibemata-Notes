@@ -8,6 +8,7 @@
 
 mod conflict;
 mod highlight;
+mod overlays;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -15,7 +16,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
+use vibemata_core::markdown::{self, ListEnter};
 use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError};
 use vibemata_core::watch::VaultWatcher;
 
@@ -181,7 +183,7 @@ fn build_window(app: &adw::Application) {
     window.add_action(&restore_action);
 
     let style_manager = adw::StyleManager::default();
-    let highlighter = Highlighter::new(&buffer, style_manager.is_dark(), true);
+    let highlighter = Highlighter::new(&editor, style_manager.is_dark(), true);
 
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -215,6 +217,23 @@ fn build_window(app: &adw::Application) {
             ui.schedule_restyle(true);
         }
     });
+    let keys = gtk::EventControllerKey::new();
+    // Before the text view inserts a plain line break.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let ui = Rc::clone(&ui);
+        move |_, key, _, modifiers| {
+            let modified = modifiers.intersects(
+                gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK,
+            );
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) && !modified && ui.enter_in_list() {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        }
+    });
+    ui.editor.add_controller(keys);
     buffer.connect_cursor_position_notify({
         let ui = Rc::clone(&ui);
         move |_| ui.schedule_restyle(false)
@@ -314,6 +333,41 @@ impl Ui {
                 glib::ControlFlow::Break
             });
         }
+    }
+
+    /// Handles Enter in a list item: starts the next item, or ends the list if the
+    /// item is empty (see `markdown::list_enter`). Returns `false` to let the text
+    /// view insert a plain line break.
+    fn enter_in_list(&self) -> bool {
+        if self.state.borrow().open.is_none() || self.buffer.has_selection() {
+            return false;
+        }
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let mut line_start = self.buffer.iter_at_offset(cursor.offset());
+        line_start.set_line_offset(0);
+        let mut line_end = self.buffer.iter_at_offset(cursor.offset());
+        if !line_end.ends_line() {
+            line_end.forward_to_line_end();
+        }
+        let line = self.buffer.text(&line_start, &line_end, true);
+        let before_cursor = self.buffer.text(&line_start, &cursor, true);
+        let Some(action) = markdown::list_enter(&line, before_cursor.len()) else {
+            return false;
+        };
+        let line_offset = line_start.offset();
+        self.buffer.begin_user_action();
+        match action {
+            ListEnter::Continue(text) => self.buffer.insert_at_cursor(&text),
+            ListEnter::End(range) => {
+                let chars = |byte: usize| i32::try_from(line[..byte].chars().count()).unwrap_or(0);
+                let mut start = self.buffer.iter_at_offset(line_offset + chars(range.start));
+                let mut end = self.buffer.iter_at_offset(line_offset + chars(range.end));
+                self.buffer.delete(&mut start, &mut end);
+            }
+        }
+        self.buffer.end_user_action();
+        self.editor.scroll_mark_onscreen(&self.buffer.get_insert());
+        true
     }
 
     /// Switches between source mode and live preview, keeping the cursor in view.

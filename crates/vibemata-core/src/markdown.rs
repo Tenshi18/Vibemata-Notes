@@ -33,13 +33,20 @@ pub enum Style {
     Html,
     /// A thematic break (`---`, `***`).
     Rule,
-    /// `[ ]` or `[x]` at the start of a task list item.
-    TaskMarker,
+    /// `[ ]` or `[x]` at the start of a task list item. Its element is the bullet
+    /// and the marker together (`- [ ]`), which live preview covers with a checkbox.
+    TaskMarker { checked: bool },
+    /// The text on the first line of a checked task item, without surrounding
+    /// whitespace.
+    CompletedTask,
     /// An inline `#tag`.
     Tag,
-    /// A list bullet or number, including the space after it. Stays visible in
-    /// live preview.
+    /// A list bullet or number, including the space after it. Numbers stay
+    /// visible in live preview; in a task item the checkbox covers the bullet
+    /// together with the task marker (see [`Style::TaskMarker`]).
     ListMarker,
+    /// The `-`, `*` or `+` character of a bullet; live preview draws `•` over it.
+    Bullet,
     /// Syntax punctuation that live preview hides away from the cursor: `#` of
     /// headings, `**`, `[`, `](url)`, backticks, `$`, `>`. Never contains a line break
     /// that the rendered text needs.
@@ -124,6 +131,8 @@ struct Open {
     last: usize,
     /// Whether text inside may contain `#tags` (not in code, front matter or HTML).
     scan_tags: bool,
+    /// For a list item: its `[ ]`/`[x]` marker, if it is a task.
+    task: Option<Range<usize>>,
 }
 
 impl Open {
@@ -173,14 +182,21 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 }
                 let opaque = matches!(tag, Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::HtmlBlock);
                 let scan_tags = !opaque && stack.last().is_none_or(|parent| parent.scan_tags);
-                stack.push(Open { last: range.start, range, gaps, quote, first: None, scan_tags });
+                stack.push(Open { last: range.start, range, gaps, quote, first: None, scan_tags, task: None });
             }
             Event::End(_) => {
                 let Some(open) = stack.pop() else { continue };
                 if let Some(first) = open.first {
                     match open.gaps {
                         Gaps::None => {}
-                        Gaps::ListMarker => spans.add(open.range.start..first, Style::ListMarker),
+                        Gaps::ListMarker => {
+                            let marker = open.range.start..first;
+                            spans.add(marker.clone(), Style::ListMarker);
+                            // A task's bullet is covered by its checkbox instead.
+                            if open.task.is_none() && source[marker].starts_with(['-', '*', '+']) {
+                                spans.add(open.range.start..open.range.start + 1, Style::Bullet);
+                            }
+                        }
                         Gaps::Markup => {
                             let element = without_line_break(source, &open.range);
                             spans.add_markup(open.range.start..first, element.clone());
@@ -219,13 +235,96 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     Event::Html(_) | Event::InlineHtml(_) => spans.add(range, Style::Html),
                     Event::FootnoteReference(_) => spans.add(range, Style::FootnoteReference),
                     Event::Rule => spans.add(range, Style::Rule),
-                    Event::TaskListMarker(_) => spans.add(range, Style::TaskMarker),
+                    Event::TaskListMarker(checked) => {
+                        if checked {
+                            let line_end = source[range.end..].find(['\r', '\n']).map_or(source.len(), |i| range.end + i);
+                            let rest = &source[range.end..line_end];
+                            let start = range.end + (rest.len() - rest.trim_start().len());
+                            spans.add(start..range.end + rest.trim_end().len(), Style::CompletedTask);
+                        }
+                        // The bullet before the marker belongs to the same element.
+                        let item = stack.iter_mut().rev().find(|open| open.gaps == Gaps::ListMarker);
+                        let element_start = match item {
+                            Some(item) => {
+                                item.task = Some(range.clone());
+                                item.range.start
+                            }
+                            None => range.start,
+                        };
+                        spans.add_with_element(range.clone(), Style::TaskMarker { checked }, element_start..range.end);
+                    }
                     _ => {}
                 }
             }
         }
     }
     spans.list
+}
+
+/// What pressing Enter in a list item does, from [`list_enter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListEnter {
+    /// Insert this text at the cursor: a line break and the next item's marker.
+    Continue(String),
+    /// The item is empty: clear this byte range of the line, ending the list.
+    End(Range<usize>),
+}
+
+/// The list item marker at the start of a line: indent, bullet or number, at
+/// least one space, and an optional task marker with one space.
+struct ListPrefix<'a> {
+    indent: &'a str,
+    /// `-`, `*`, `+`, or the next number with its delimiter (`2.`, `2)`).
+    next_marker: String,
+    task: bool,
+    /// Byte length of the whole prefix. All prefix characters are ASCII.
+    len: usize,
+}
+
+fn list_prefix(line: &str) -> Option<ListPrefix<'_>> {
+    let rest = line.trim_start_matches([' ', '\t']);
+    let indent = &line[..line.len() - rest.len()];
+    let (next_marker, marker_len) = match rest.chars().next()? {
+        bullet @ ('-' | '*' | '+') => (bullet.to_string(), 1),
+        _ => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if !(1..=9).contains(&digits) {
+                return None;
+            }
+            let delimiter = rest[digits..].chars().next().filter(|c| matches!(c, '.' | ')'))?;
+            let number: u64 = rest[..digits].parse().ok()?;
+            (format!("{}{delimiter}", number + 1), digits + 1)
+        }
+    };
+    let after_marker = &rest[marker_len..];
+    let spaces = after_marker.len() - after_marker.trim_start_matches(' ').len();
+    if spaces == 0 {
+        return None; // `-text`, `**bold**`, `---` and a lone `-` are not items.
+    }
+    let mut len = indent.len() + marker_len + spaces;
+    let body = &line[len..];
+    let task = ["[ ]", "[x]", "[X]"].iter().any(|marker| body.starts_with(marker))
+        && (body.len() == 3 || body[3..].starts_with(' '));
+    if task {
+        len += body.len().min(4);
+    }
+    Some(ListPrefix { indent, next_marker, task, len })
+}
+
+/// Decides what Enter does in `line` with the cursor at byte offset `cursor`:
+/// continue the list with a new item (unchecked if it is a task list), or end it
+/// if the item is empty. `None` means Enter is not special here (not a list item,
+/// or the cursor is inside the marker).
+pub fn list_enter(line: &str, cursor: usize) -> Option<ListEnter> {
+    let prefix = list_prefix(line)?;
+    if cursor < prefix.len {
+        return None;
+    }
+    if line[prefix.len..].trim().is_empty() {
+        return Some(ListEnter::End(0..line.len()));
+    }
+    let task = if prefix.task { "[ ] " } else { "" };
+    Some(ListEnter::Continue(format!("\n{}{} {task}", prefix.indent, prefix.next_marker)))
 }
 
 fn heading_level(level: HeadingLevel) -> u8 {
@@ -367,10 +466,45 @@ mod tests {
     #[test]
     fn marks_tasks_math_and_list_bullets() {
         let text = "- [ ] todo $x^2$\n";
-        assert_eq!(spans_of(text, Style::TaskMarker), ["[ ]"]);
+        assert_eq!(spans_of(text, Style::TaskMarker { checked: false }), ["[ ]"]);
         assert_eq!(spans_of(text, Style::Math), ["$x^2$"]);
         assert_eq!(spans_of(text, Style::ListMarker), ["- "]);
+        assert!(spans_of(text, Style::Bullet).is_empty());
         assert_eq!(spans_of(text, Style::Markup), ["$", "$"]);
+        let marker = highlight(text).into_iter().find(|s| s.style == Style::TaskMarker { checked: false });
+        assert_eq!(marker.map(|s| &text[s.element]), Some("- [ ]"));
+    }
+
+    #[test]
+    fn marks_bullets_of_plain_items_only() {
+        let text = "- a\n\n* b\n\n1. c\n";
+        assert_eq!(spans_of(text, Style::Bullet), ["-", "*"]);
+        assert_eq!(spans_of(text, Style::ListMarker), ["- ", "* ", "1. "]);
+    }
+
+    #[test]
+    fn marks_checked_tasks_and_their_first_line() {
+        let text = "- [x] done\n  more\n- [ ] open\n";
+        assert_eq!(spans_of(text, Style::TaskMarker { checked: true }), ["[x]"]);
+        assert_eq!(spans_of(text, Style::TaskMarker { checked: false }), ["[ ]"]);
+        assert_eq!(spans_of(text, Style::CompletedTask), ["done"]);
+        assert!(spans_of("- [x] \n", Style::CompletedTask).is_empty());
+    }
+
+    #[test]
+    fn enter_continues_lists_and_ends_empty_items() {
+        let cont = |s: &str| Some(ListEnter::Continue(s.to_string()));
+        assert_eq!(list_enter("- a", 3), cont("\n- "));
+        assert_eq!(list_enter("  * a", 5), cont("\n  * "));
+        assert_eq!(list_enter("- [x] done", 10), cont("\n- [ ] "));
+        assert_eq!(list_enter("9. a", 4), cont("\n10. "));
+        assert_eq!(list_enter("3) a", 4), cont("\n4) "));
+        assert_eq!(list_enter("- [ ] ", 6), Some(ListEnter::End(0..6)));
+        assert_eq!(list_enter("  - ", 4), Some(ListEnter::End(0..4)));
+        assert_eq!(list_enter("- a", 1), None);
+        for not_a_list in ["-", "---", "**b**", "text", "1.5 m", ""] {
+            assert_eq!(list_enter(not_a_list, not_a_list.len()), None, "{not_a_list:?}");
+        }
     }
 
     #[test]
