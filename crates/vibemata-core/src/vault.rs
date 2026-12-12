@@ -19,6 +19,8 @@ pub enum VaultError {
     NotADirectory(PathBuf),
     /// Absolute, escaping (`..`), hidden, or not a `.md` file.
     InvalidPath(PathBuf),
+    /// A name typed by the user cannot be used for a note; the text says why.
+    InvalidName(String),
     /// The note is not valid UTF-8; it is refused rather than lossily converted,
     /// because saving a lossy conversion would corrupt the file.
     NotUtf8(PathBuf),
@@ -36,6 +38,7 @@ impl fmt::Display for VaultError {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::NotADirectory(p) => write!(f, "{} is not a folder", p.display()),
             Self::InvalidPath(p) => write!(f, "{} is not a valid note path", p.display()),
+            Self::InvalidName(reason) => f.write_str(reason),
             Self::NotUtf8(p) => write!(f, "{} is not valid UTF-8 text", p.display()),
             Self::Symlink(p) => write!(f, "{} is a symbolic link, which vaults do not follow", p.display()),
             Self::Conflict(p) => write!(f, "{} changed on disk since it was read", p.display()),
@@ -83,6 +86,136 @@ impl NotePath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+
+    /// The folder the note is in.
+    pub fn folder(&self) -> FolderPath {
+        FolderPath(self.0.parent().map(Path::to_path_buf).unwrap_or_default())
+    }
+
+    /// The note renamed to `name`, typed by the user (see [`check_name`]), in the
+    /// same folder. The note's extension is kept unless `name` ends in `.md`.
+    pub fn renamed(&self, name: &str) -> Result<Self, VaultError> {
+        let name = check_name(name)?;
+        let file_name = if has_note_extension(Path::new(name)) {
+            name.to_string()
+        } else {
+            let extension = self.0.extension().and_then(OsStr::to_str).unwrap_or("md");
+            format!("{name}.{extension}")
+        };
+        Self::new(self.0.with_file_name(file_name))
+    }
+
+    /// The note moved into `folder`, keeping its name.
+    pub fn moved_to(&self, folder: &FolderPath) -> Self {
+        Self(folder.0.join(self.0.file_name().unwrap_or_default()))
+    }
+}
+
+/// A validated, normalized path of a folder relative to the vault root. The
+/// empty path is the vault root itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FolderPath(PathBuf);
+
+impl FolderPath {
+    pub fn root() -> Self {
+        Self::default()
+    }
+
+    /// Accepts only relative paths to visible folders that stay inside the vault.
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let path = path.as_ref();
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(name) if !is_hidden(name) => normalized.push(name),
+                _ => return Err(VaultError::InvalidPath(path.to_path_buf())),
+            }
+        }
+        Ok(Self(normalized))
+    }
+
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.as_os_str().is_empty()
+    }
+
+    /// The folder containing this one; `None` for the vault root.
+    pub fn parent(&self) -> Option<Self> {
+        self.0.parent().map(|parent| Self(parent.to_path_buf()))
+    }
+
+    /// Whether `path` is this folder or inside it.
+    pub fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.0)
+    }
+
+    /// A new subfolder named `name`, typed by the user (see [`check_name`]).
+    pub fn folder(&self, name: &str) -> Result<Self, VaultError> {
+        Ok(Self(self.0.join(check_name(name)?)))
+    }
+
+    /// A new note in this folder named `name`, typed by the user (see
+    /// [`check_name`]). `.md` is added unless present.
+    pub fn note(&self, name: &str) -> Result<NotePath, VaultError> {
+        let name = check_name(name)?;
+        let path = self.0.join(name);
+        if has_note_extension(&path) {
+            NotePath::new(path)
+        } else {
+            NotePath::new(self.0.join(format!("{name}.md")))
+        }
+    }
+
+    /// The folder renamed to `name`, typed by the user (see [`check_name`]).
+    pub fn renamed(&self, name: &str) -> Result<Self, VaultError> {
+        let parent = self.parent().ok_or_else(|| VaultError::InvalidPath(PathBuf::new()))?;
+        parent.folder(name)
+    }
+
+    /// The folder moved into `folder`, keeping its name. `None` for the vault root.
+    pub fn moved_to(&self, folder: &FolderPath) -> Option<Self> {
+        Some(Self(folder.0.join(self.0.file_name()?)))
+    }
+}
+
+impl fmt::Display for FolderPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
+/// Checks a note or folder name typed by the user and returns it trimmed.
+///
+/// A name is one path component: `/` is refused, since folders are made and
+/// chosen separately. Also refused: names starting with `.` (hidden), control
+/// characters, characters that break links (`[ ] # ^ |`), and characters not
+/// allowed in file names on other systems the vault may sync to (`\ : * ? " < >`).
+pub fn check_name(name: &str) -> Result<&str, VaultError> {
+    const FORBIDDEN: &[char] = &['/', '[', ']', '#', '^', '|', '\\', ':', '*', '?', '"', '<', '>'];
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(VaultError::InvalidName("Enter a name.".into()));
+    }
+    if name.starts_with('.') {
+        return Err(VaultError::InvalidName("Names cannot start with “.”.".into()));
+    }
+    if let Some(c) = name.chars().find(|c| FORBIDDEN.contains(c) || c.is_control()) {
+        return Err(VaultError::InvalidName(format!("Names cannot contain “{}”.", c.escape_debug())));
+    }
+    Ok(name)
+}
+
+/// The folders and notes of a vault, from one [`Vault::scan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultTree {
+    /// Sorted; includes empty folders, but not the vault root.
+    pub folders: Vec<FolderPath>,
+    /// Sorted.
+    pub notes: Vec<NotePath>,
 }
 
 impl fmt::Display for NotePath {
@@ -146,6 +279,13 @@ impl Vault {
     /// Lists all visible `.md` files, sorted by path. Hidden entries (names starting
     /// with `.`), symbolic links and non-regular files are skipped.
     pub fn list_notes(&self) -> Result<Vec<NotePath>, VaultError> {
+        Ok(self.scan()?.notes)
+    }
+
+    /// Lists all visible folders and `.md` files. Hidden entries (names starting
+    /// with `.`), symbolic links and non-regular files are skipped.
+    pub fn scan(&self) -> Result<VaultTree, VaultError> {
+        let mut folders = Vec::new();
         let mut notes = Vec::new();
         let mut pending = vec![PathBuf::new()];
         while let Some(relative_dir) = pending.pop() {
@@ -160,14 +300,16 @@ impl Vault {
                 let file_type = entry.file_type().map_err(|e| io_error(&entry.path(), e))?;
                 let relative = relative_dir.join(&name);
                 if file_type.is_dir() {
+                    folders.push(FolderPath(relative.clone()));
                     pending.push(relative);
                 } else if file_type.is_file() && has_note_extension(&relative) {
                     notes.push(NotePath(relative));
                 }
             }
         }
+        folders.sort();
         notes.sort();
-        Ok(notes)
+        Ok(VaultTree { folders, notes })
     }
 
     pub fn read_note(&self, note: &NotePath) -> Result<Note, VaultError> {
@@ -237,10 +379,142 @@ impl Vault {
         Err(VaultError::Conflict(self.root.join(&note.0)))
     }
 
-    /// Resolves a note path, refusing to pass through symbolic links (ADR-0003).
+    /// Renames or moves a note, creating the target's folders. Never overwrites:
+    /// if `to` exists, [`VaultError::Conflict`] is returned and nothing changes.
+    /// The file is moved as it is on disk; save unsaved edits first.
+    pub fn rename_note(&self, from: &NotePath, to: &NotePath) -> Result<(), VaultError> {
+        if from == to {
+            return Ok(());
+        }
+        let source = self.checked(&from.0)?;
+        let target = self.checked(&to.0)?;
+        let source_meta = fs::symlink_metadata(&source).map_err(|e| io_error(&source, e))?;
+        if !source_meta.is_file() {
+            return Err(VaultError::InvalidPath(source));
+        }
+        let parent = target.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+        // A hard link is created only if the target does not exist, atomically;
+        // removing the source then completes the move.
+        match fs::hard_link(&source, &target) {
+            Ok(()) => fs::remove_file(&source).map_err(|e| io_error(&source, e))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // On a case-insensitive file system, `a.md` -> `A.md` finds the
+                // source itself; renaming it in place is safe.
+                if !is_same_file(&source_meta, &target) {
+                    return Err(VaultError::Conflict(target));
+                }
+                fs::rename(&source, &target).map_err(|e| io_error(&target, e))?;
+            }
+            Err(_) => {
+                // File systems without hard links (FAT, some FUSE mounts): check,
+                // then rename. Unlike the link, this leaves a short window in which
+                // another app could create the target.
+                if fs::symlink_metadata(&target).is_ok() {
+                    return Err(VaultError::Conflict(target));
+                }
+                fs::rename(&source, &target).map_err(|e| io_error(&target, e))?;
+            }
+        }
+        for dir in [source.parent(), target.parent()].into_iter().flatten() {
+            File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| io_error(dir, e))?;
+        }
+        Ok(())
+    }
+
+    /// Moves a note to the trash with `trash`, which the platform provides (the
+    /// freedesktop trash on Linux). The path is checked like any other vault
+    /// access first, so `trash` only ever receives a regular file in the vault.
+    pub fn trash_note(
+        &self,
+        note: &NotePath,
+        trash: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), VaultError> {
+        let path = self.checked(&note.0)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
+        if !meta.is_file() {
+            return Err(VaultError::InvalidPath(path));
+        }
+        trash(&path).map_err(|e| io_error(&path, e))
+    }
+
+    /// Creates an empty folder. Its parent must exist. If something already
+    /// exists at that path, [`VaultError::Conflict`] is returned.
+    pub fn create_folder(&self, folder: &FolderPath) -> Result<(), VaultError> {
+        let path = self.checked_folder(folder)?;
+        match fs::create_dir(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(VaultError::Conflict(path)),
+            Err(e) => Err(io_error(&path, e)),
+        }
+    }
+
+    /// Renames or moves a folder with everything in it. Never overwrites: if
+    /// `to` exists, [`VaultError::Conflict`] is returned and nothing changes. A
+    /// folder cannot be moved into itself. Save unsaved edits to notes inside first.
+    pub fn rename_folder(&self, from: &FolderPath, to: &FolderPath) -> Result<(), VaultError> {
+        if from == to {
+            return Ok(());
+        }
+        let source = self.checked_folder(from)?;
+        let target = self.checked_folder(to)?;
+        if from.contains(&to.0) {
+            return Err(VaultError::InvalidName("A folder cannot be moved into itself.".into()));
+        }
+        let source_meta = fs::symlink_metadata(&source).map_err(|e| io_error(&source, e))?;
+        if !source_meta.is_dir() {
+            return Err(VaultError::InvalidPath(source));
+        }
+        // Folders cannot be hard-linked, so this checks, then renames. rename(2)
+        // fails if a file or a non-empty folder appeared at the target in between;
+        // only an empty folder created there by another app at that moment would
+        // be replaced. On a case-insensitive file system, `a` -> `A` finds the
+        // source itself, which is fine.
+        if fs::symlink_metadata(&target).is_ok() && !is_same_file(&source_meta, &target) {
+            return Err(VaultError::Conflict(target));
+        }
+        let parent = target.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+        fs::rename(&source, &target).map_err(|e| io_error(&target, e))?;
+        for dir in [source.parent(), target.parent()].into_iter().flatten() {
+            File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| io_error(dir, e))?;
+        }
+        Ok(())
+    }
+
+    /// Moves a folder with everything in it to the trash with `trash`, like
+    /// [`Vault::trash_note`]. The vault root cannot be trashed.
+    pub fn trash_folder(
+        &self,
+        folder: &FolderPath,
+        trash: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), VaultError> {
+        let path = self.checked_folder(folder)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
+        if !meta.is_dir() {
+            return Err(VaultError::InvalidPath(path));
+        }
+        trash(&path).map_err(|e| io_error(&path, e))
+    }
+
+    /// Resolves a folder path other than the vault root, refusing to pass
+    /// through symbolic links.
+    fn checked_folder(&self, folder: &FolderPath) -> Result<PathBuf, VaultError> {
+        if folder.is_root() {
+            return Err(VaultError::InvalidPath(self.root.clone()));
+        }
+        self.checked(&folder.0)
+    }
+
     fn checked_path(&self, note: &NotePath) -> Result<PathBuf, VaultError> {
+        self.checked(&note.0)
+    }
+
+    /// Resolves a validated vault-relative path, refusing to pass through
+    /// symbolic links (ADR-0003).
+    fn checked(&self, relative: &Path) -> Result<PathBuf, VaultError> {
         let mut path = self.root.clone();
-        for component in note.0.components() {
+        for component in relative.components() {
             path.push(component);
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_symlink() => return Err(VaultError::Symlink(path)),
@@ -249,7 +523,7 @@ impl Vault {
                 Err(e) => return Err(io_error(&path, e)),
             }
         }
-        Ok(self.root.join(&note.0))
+        Ok(self.root.join(relative))
     }
 }
 
@@ -280,6 +554,12 @@ fn atomic_write(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>)
     result.map_err(|e| io_error(path, e))
 }
 
+/// Whether `path` is the file described by `meta` (same device and inode).
+fn is_same_file(meta: &fs::Metadata, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|other| other.dev() == meta.dev() && other.ino() == meta.ino())
+}
+
 pub(crate) fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
 }
@@ -292,6 +572,112 @@ fn has_note_extension(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
+
+    #[test]
+    fn scan_lists_folders_including_empty_ones() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("a/empty")).unwrap();
+        fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        fs::write(dir.path().join("a/n.md"), "").unwrap();
+        let tree = Vault::open(dir.path()).unwrap().scan().unwrap();
+        assert_eq!(tree.folders, [FolderPath::new("a").unwrap(), FolderPath::new("a/empty").unwrap()]);
+        assert_eq!(tree.notes, [NotePath::new("a/n.md").unwrap()]);
+    }
+
+    #[test]
+    fn names_become_paths_in_the_folder() {
+        let a = FolderPath::new("a").unwrap();
+        let path = |note: NotePath| note.as_path().to_path_buf();
+        assert_eq!(path(a.note("Idea").unwrap()), PathBuf::from("a/Idea.md"));
+        assert_eq!(path(a.note(" Plan.md ").unwrap()), PathBuf::from("a/Plan.md"));
+        assert_eq!(path(FolderPath::root().note("Top").unwrap()), PathBuf::from("Top.md"));
+        assert_eq!(a.folder("Sub").unwrap().as_path(), Path::new("a/Sub"));
+        for bad in ["", "  ", "x/", "a/b", "/Top", ".hidden", "..", "what?", "a#b", "[[x]]", "c:d", "t\tab"] {
+            assert!(a.note(bad).is_err() && a.folder(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn renaming_keeps_the_folder_and_the_extension() {
+        let note = NotePath::new("a/Old.MD").unwrap();
+        assert_eq!(note.renamed("New").unwrap().as_path(), Path::new("a/New.MD"));
+        assert_eq!(note.renamed("New.md").unwrap().as_path(), Path::new("a/New.md"));
+        assert_eq!(note.moved_to(&FolderPath::root()).as_path(), Path::new("Old.MD"));
+        let folder = FolderPath::new("a/b").unwrap();
+        assert_eq!(folder.renamed("c").unwrap().as_path(), Path::new("a/c"));
+        assert_eq!(folder.moved_to(&FolderPath::root()).unwrap().as_path(), Path::new("b"));
+        assert!(FolderPath::root().renamed("x").is_err());
+        assert!(FolderPath::new("../x").is_err() && FolderPath::new(".git").is_err());
+    }
+
+    #[test]
+    fn folders_are_created_moved_and_trashed_without_overwriting() {
+        let dir = TempDir::new();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = FolderPath::new("a").unwrap();
+        let b = FolderPath::new("b").unwrap();
+        vault.create_folder(&a).unwrap();
+        vault.create_folder(&b).unwrap();
+        assert!(matches!(vault.create_folder(&a), Err(VaultError::Conflict(_))));
+        assert!(vault.create_folder(&FolderPath::root()).is_err());
+        vault.write_note(&NotePath::new("a/n.md").unwrap(), "N", None).unwrap();
+
+        // Into itself, onto an existing folder: refused, nothing changes.
+        assert!(vault.rename_folder(&a, &FolderPath::new("a/x").unwrap()).is_err());
+        assert!(matches!(vault.rename_folder(&a, &b), Err(VaultError::Conflict(_))));
+        assert!(dir.path().join("a/n.md").exists());
+
+        let moved = a.moved_to(&b).unwrap();
+        vault.rename_folder(&a, &moved).unwrap();
+        assert_eq!(vault.read_note(&NotePath::new("b/a/n.md").unwrap()).unwrap().text, "N");
+        assert!(!dir.path().join("a").exists());
+
+        let mut trashed = None;
+        vault
+            .trash_folder(&moved, |path| {
+                trashed = Some(path.to_path_buf());
+                fs::remove_dir_all(path)
+            })
+            .unwrap();
+        assert_eq!(trashed, Some(vault.root().join("b/a")));
+        assert!(vault.trash_folder(&FolderPath::root(), |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn rename_moves_notes_into_new_folders_and_never_overwrites() {
+        let dir = TempDir::new();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = NotePath::new("a.md").unwrap();
+        let b = NotePath::new("sub/b.md").unwrap();
+        let c = NotePath::new("c.md").unwrap();
+        vault.write_note(&a, "A", None).unwrap();
+        vault.write_note(&c, "C", None).unwrap();
+
+        vault.rename_note(&a, &b).unwrap();
+        assert!(!dir.path().join("a.md").exists());
+        assert_eq!(vault.read_note(&b).unwrap().text, "A");
+
+        assert!(matches!(vault.rename_note(&b, &c), Err(VaultError::Conflict(_))));
+        assert_eq!(vault.read_note(&b).unwrap().text, "A");
+        assert_eq!(vault.read_note(&c).unwrap().text, "C");
+    }
+
+    #[test]
+    fn trash_receives_only_checked_regular_files() {
+        let dir = TempDir::new();
+        let vault = Vault::open(dir.path()).unwrap();
+        let note = NotePath::new("n.md").unwrap();
+        vault.write_note(&note, "x", None).unwrap();
+        let mut trashed = None;
+        vault
+            .trash_note(&note, |path| {
+                trashed = Some(path.to_path_buf());
+                fs::remove_file(path)
+            })
+            .unwrap();
+        assert_eq!(trashed, Some(vault.root().join("n.md")));
+        assert!(vault.trash_note(&note, |_| Ok(())).is_err(), "missing note");
+    }
 
     #[test]
     fn check_note_reports_unchanged_changed_and_missing() {

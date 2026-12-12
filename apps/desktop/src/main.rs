@@ -1,7 +1,8 @@
 //! Vibemata Notes desktop app (GTK 4 / libadwaita).
 //!
 //! Open a vault folder, list its notes, edit Markdown in live preview or source
-//! mode (ADR-0007) and save safely.
+//! mode (ADR-0007) and save safely. Each note keeps its unsaved edits and undo
+//! history while other notes are shown, until saved (ADR-0010).
 //! External changes are picked up through the core's vault watcher: clean notes
 //! reload silently, and notes with unsaved edits enter a conflict state that the
 //! user resolves explicitly (ADR-0006). All vault access goes through the core.
@@ -10,8 +11,10 @@
 
 mod conflict;
 mod highlight;
+mod manage;
 mod overlays;
 mod profile;
+mod sidebar;
 mod workspace;
 
 use std::cell::{Cell, RefCell};
@@ -23,11 +26,12 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use vibemata_core::markdown::{self, ListEnter};
 use vibemata_core::state::NotePosition;
-use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError};
+use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError, VaultTree};
 use vibemata_core::watch::VaultWatcher;
 
 use crate::conflict::Resolution;
 use crate::highlight::Highlighter;
+use crate::sidebar::Sidebar;
 use crate::workspace::Persistence;
 
 const APP_ID: &str = "org.vibemata.Notes";
@@ -50,13 +54,33 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+/// A note loaded into the app: the one shown, or one with unsaved edits.
 struct OpenNote {
     path: NotePath,
-    /// The version on disk that the editor content is based on.
+    /// The version on disk that the buffer content is based on.
     version: NoteVersion,
+    /// The note's own buffer, so unsaved edits and undo history survive switching
+    /// to other notes. Its `modified` flag means "has unsaved edits".
+    buffer: gtk::TextBuffer,
+    /// Set when the note changed or vanished on disk while it had unsaved edits.
+    conflict: Option<Conflict>,
 }
 
-/// The open note changed or vanished on disk while the editor had unsaved edits.
+impl OpenNote {
+    fn text(&self) -> String {
+        buffer_text(&self.buffer)
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.buffer.is_modified()
+    }
+}
+
+fn buffer_text(buffer: &gtk::TextBuffer) -> String {
+    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+}
+
+/// A note changed or vanished on disk while it had unsaved edits.
 struct Conflict {
     /// Current disk content, or `None` if the file was deleted or moved away.
     disk: Option<Note>,
@@ -67,16 +91,18 @@ struct AppState {
     vault: Option<Vault>,
     /// Dropping it stops watching and ends the change-handling loop.
     watcher: Option<VaultWatcher>,
-    /// Notes in the same order as the rows of the sidebar list.
-    notes: Vec<NotePath>,
+    /// The vault's folders and notes, as shown in the sidebar.
+    tree: VaultTree,
+    /// The note shown in the editor.
     open: Option<OpenNote>,
-    /// The editor holds edits that are not on disk yet.
-    dirty: bool,
-    /// Set while the buffer is filled programmatically, so it is not marked dirty.
+    /// Notes with unsaved edits that are not shown. Notes without unsaved edits
+    /// are dropped when left and read from disk again when shown.
+    unsaved: Vec<OpenNote>,
+    /// Set while a buffer is filled programmatically, so it is not restyled
+    /// before the new text is styled as a whole.
     loading: bool,
-    /// The user was told unsaved edits will be lost if they close again.
-    discard_on_close: bool,
-    conflict: Option<Conflict>,
+    /// The user chose to save or discard unsaved edits, so the window may close.
+    close_confirmed: bool,
     /// A clean note that was closed because it vanished from disk, for "Restore".
     vanished: Option<(NotePath, String)>,
 }
@@ -84,12 +110,13 @@ struct AppState {
 /// Widgets plus state. Held by signal closures for the lifetime of the single window.
 struct Ui {
     window: adw::ApplicationWindow,
-    note_list: gtk::ListBox,
+    sidebar: Sidebar,
     editor: gtk::TextView,
     editor_scroll: gtk::ScrolledWindow,
     paned: gtk::Paned,
     cover: gtk::Picture,
-    buffer: gtk::TextBuffer,
+    /// Shown while no note is open. Every note's buffer shares its tag table.
+    blank: gtk::TextBuffer,
     highlighter: Highlighter,
     /// A styling update is scheduled.
     restyle_pending: Cell<bool>,
@@ -99,6 +126,8 @@ struct Ui {
     toasts: adw::ToastOverlay,
     save_action: gio::SimpleAction,
     source_action: gio::SimpleAction,
+    /// Rename, move and trash: enabled while a vault is open.
+    item_actions: [gio::SimpleAction; 3],
     /// Not borrowed across GTK calls either.
     persistence: RefCell<Persistence>,
     state_save_pending: Cell<bool>,
@@ -116,17 +145,11 @@ fn build_window(app: &adw::Application) {
         return;
     }
 
-    let note_list = gtk::ListBox::new();
-    note_list.add_css_class("navigation-sidebar");
-    let sidebar = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .width_request(200)
-        .child(&note_list)
-        .build();
+    let sidebar = Sidebar::new();
 
-    let buffer = gtk::TextBuffer::new(None);
+    let blank = gtk::TextBuffer::new(None);
     let editor = gtk::TextView::builder()
-        .buffer(&buffer)
+        .buffer(&blank)
         .wrap_mode(gtk::WrapMode::WordChar)
         .left_margin(24)
         .right_margin(24)
@@ -160,7 +183,7 @@ fn build_window(app: &adw::Application) {
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .start_child(&sidebar)
+        .start_child(&sidebar.widget)
         .end_child(&editor_pane)
         .resize_start_child(false)
         .shrink_start_child(false)
@@ -181,8 +204,46 @@ fn build_window(app: &adw::Application) {
         .tooltip_text("Save (Ctrl+S)")
         .action_name("win.save")
         .build();
+    let new_note_button = gtk::Button::builder()
+        .icon_name("document-new-symbolic")
+        .tooltip_text("New Note (Ctrl+N)")
+        .action_name("win.new-note")
+        .build();
+    let new_folder_button = gtk::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .tooltip_text("New Folder")
+        .action_name("win.new-folder")
+        .build();
+    // Right-click menus of the sidebar; the header menu is the note menu.
+    let menu = |sections: &[&[(&str, &str)]]| {
+        let menu = gio::Menu::new();
+        for section in sections {
+            let items = gio::Menu::new();
+            for (label, action) in *section {
+                items.append(Some(*label), Some(*action));
+            }
+            menu.append_section(None, &items);
+        }
+        menu
+    };
+    let edit_items: &[(&str, &str)] = &[("Rename", "win.rename"), ("Move to…", "win.move-to")];
+    let trash_items: &[(&str, &str)] = &[("Move to Trash", "win.trash")];
+    let note_menu =
+        menu(&[&[("New Note", "win.new-note"), ("New Folder", "win.new-folder")], edit_items, trash_items]);
+    let folder_menu =
+        menu(&[&[("New Note Here", "win.new-note"), ("New Folder Here", "win.new-folder")], edit_items, trash_items]);
+    let empty_menu = menu(&[&[("New Note", "win.new-note"), ("New Folder", "win.new-folder")]]);
+    let menu_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Note")
+        .menu_model(&note_menu)
+        .build();
+    sidebar.set_context_menus(note_menu.upcast_ref(), folder_menu.upcast_ref(), empty_menu.upcast_ref());
     let header = adw::HeaderBar::new();
     header.pack_start(&open_button);
+    header.pack_start(&new_note_button);
+    header.pack_start(&new_folder_button);
+    header.pack_end(&menu_button);
     header.pack_end(&save_button);
     header.pack_end(&source_button);
 
@@ -210,6 +271,20 @@ fn build_window(app: &adw::Application) {
     app.set_accels_for_action("win.source-mode", &["<Control>e"]);
     let restore_action = gio::SimpleAction::new("restore-note", None);
     window.add_action(&restore_action);
+    let new_note_action = gio::SimpleAction::new("new-note", None);
+    window.add_action(&new_note_action);
+    app.set_accels_for_action("win.new-note", &["<Control>n"]);
+    let new_folder_action = gio::SimpleAction::new("new-folder", None);
+    window.add_action(&new_folder_action);
+    // Act on the row selected in the sidebar, or the open note; enabled while a
+    // vault is open. Delete is handled by the sidebar only, not the editor.
+    let item_actions = ["rename", "move-to", "trash"].map(|name| {
+        let action = gio::SimpleAction::new(name, None);
+        action.set_enabled(false);
+        window.add_action(&action);
+        action
+    });
+    app.set_accels_for_action("win.rename", &["F2"]);
 
     // Only a starting size: tiling and scrolling window managers decide it.
     let persistence = Persistence::load();
@@ -230,12 +305,12 @@ fn build_window(app: &adw::Application) {
 
     let ui = Rc::new(Ui {
         window: window.clone(),
-        note_list: note_list.clone(),
+        sidebar,
         editor,
         editor_scroll,
         paned,
         cover,
-        buffer: buffer.clone(),
+        blank,
         highlighter,
         restyle_pending: Cell::new(false),
         reparse_pending: Cell::new(false),
@@ -243,6 +318,7 @@ fn build_window(app: &adw::Application) {
         toasts,
         save_action: save_action.clone(),
         source_action: source_action.clone(),
+        item_actions: item_actions.clone(),
         persistence: RefCell::new(persistence),
         state_save_pending: Cell::new(false),
         load_generation: Rc::default(),
@@ -258,13 +334,6 @@ fn build_window(app: &adw::Application) {
     restore_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| ui.restore_vanished()
-    });
-    buffer.connect_changed({
-        let ui = Rc::clone(&ui);
-        move |_| {
-            ui.mark_dirty();
-            ui.schedule_restyle(true);
-        }
     });
     let keys = gtk::EventControllerKey::new();
     // Before the text view inserts a plain line break.
@@ -283,13 +352,6 @@ fn build_window(app: &adw::Application) {
         }
     });
     ui.editor.add_controller(keys);
-    buffer.connect_cursor_position_notify({
-        let ui = Rc::clone(&ui);
-        move |_| {
-            ui.schedule_restyle(false);
-            ui.schedule_state_save();
-        }
-    });
     ui.editor_scroll.vadjustment().connect_value_changed({
         let ui = Rc::clone(&ui);
         move |_| ui.schedule_state_save()
@@ -306,14 +368,55 @@ fn build_window(app: &adw::Application) {
         let ui = Rc::clone(&ui);
         move |manager| ui.highlighter.set_dark(manager.is_dark())
     });
-    note_list.connect_row_selected({
+    ui.sidebar.connect_open({
         let ui = Rc::clone(&ui);
-        move |_, row| {
-            if let Some(row) = row {
-                ui.select_note(row.index());
+        move |note| ui.select_note(note)
+    });
+    new_note_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.new_note()
+    });
+    new_folder_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.new_folder()
+    });
+    let [rename_action, move_action, trash_action] = &item_actions;
+    rename_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.start_rename()
+    });
+    move_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.move_to()
+    });
+    trash_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.trash()
+    });
+    ui.sidebar.connect_rename({
+        let ui = Rc::clone(&ui);
+        move |item, name| ui.rename_item(item, &name)
+    });
+    ui.sidebar.connect_move({
+        let ui = Rc::clone(&ui);
+        move |item, folder| ui.move_item(item, &folder)
+    });
+    // Delete in the sidebar moves the selected row to the trash, after asking.
+    let sidebar_keys = gtk::EventControllerKey::new();
+    sidebar_keys.connect_key_pressed({
+        let window = window.clone();
+        move |_, key, _, modifiers| {
+            // Not while a row is being renamed: Delete edits the name then.
+            let renaming = gtk::prelude::RootExt::focus(&window).is_some_and(|focus| focus.is::<gtk::Text>());
+            if matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete) && modifiers.is_empty() && !renaming {
+                let _ = WidgetExt::activate_action(&window, "win.trash", None);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
             }
         }
     });
+    ui.sidebar.widget.add_controller(sidebar_keys);
     banner.connect_button_clicked({
         let ui = Rc::clone(&ui);
         move |_| ui.show_conflict_dialog()
@@ -340,22 +443,77 @@ impl Ui {
             .add_toast(adw::Toast::builder().title(message).use_markup(false).build());
     }
 
-    fn editor_text(&self) -> String {
-        self.buffer
-            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true)
-            .to_string()
+    /// The buffer shown in the editor: the open note's, or the blank one.
+    fn buffer(&self) -> gtk::TextBuffer {
+        self.editor.buffer()
     }
 
-    /// Replaces the editor content without marking it dirty or making it undoable
-    /// (otherwise Ctrl+Z after opening a note would bring back the previous note).
+    fn editor_text(&self) -> String {
+        buffer_text(&self.buffer())
+    }
+
+    /// Replaces the text of the shown buffer with the version on disk, without
+    /// undo history (Ctrl+Z must not bring back text that was replaced), and
+    /// marks it as having no unsaved edits.
     fn replace_text(&self, text: &str) {
+        self.fill_buffer(&self.buffer(), text);
+        // Style at once, so a reloaded note never shows unstyled.
+        self.highlighter.apply(&self.buffer());
+    }
+
+    /// Sets `buffer`'s text without undo history and marks it unmodified.
+    fn fill_buffer(&self, buffer: &gtk::TextBuffer, text: &str) {
         self.state.borrow_mut().loading = true;
-        self.buffer.begin_irreversible_action();
-        profile::time("  set_text", || self.buffer.set_text(text));
-        self.buffer.end_irreversible_action();
+        buffer.begin_irreversible_action();
+        profile::time("  set_text", || buffer.set_text(text));
+        buffer.end_irreversible_action();
         self.state.borrow_mut().loading = false;
-        // Style at once, so a newly loaded note never shows unstyled.
-        self.highlighter.apply(&self.buffer);
+        buffer.set_modified(false);
+    }
+
+    /// A new buffer for a note, sharing the editor's tags. Its signals act only
+    /// while it is shown.
+    fn new_buffer(self: &Rc<Self>) -> gtk::TextBuffer {
+        let buffer = gtk::TextBuffer::new(Some(&self.blank.tag_table()));
+        let weak = Rc::downgrade(self);
+        buffer.connect_changed(move |buffer| {
+            if let Some(ui) = weak.upgrade()
+                && ui.buffer() == *buffer
+            {
+                ui.schedule_restyle(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        buffer.connect_cursor_position_notify(move |buffer| {
+            if let Some(ui) = weak.upgrade()
+                && ui.buffer() == *buffer
+            {
+                ui.schedule_restyle(false);
+                ui.schedule_state_save();
+            }
+        });
+        // Typing, undoing back to the saved text, saving.
+        let weak = Rc::downgrade(self);
+        buffer.connect_modified_changed(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.update_unsaved();
+            }
+        });
+        buffer
+    }
+
+    /// Shows which notes have unsaved edits: the Save action, the sidebar dots.
+    fn update_unsaved(&self) {
+        let shown_dirty = self.state.borrow().open.as_ref().is_some_and(OpenNote::is_dirty);
+        let unsaved = self.unsaved_notes();
+        self.save_action.set_enabled(shown_dirty);
+        self.sidebar.set_unsaved(&unsaved);
+    }
+
+    /// The notes with unsaved edits, the shown one first.
+    fn unsaved_notes(&self) -> Vec<NotePath> {
+        let state = self.state.borrow();
+        state.open.iter().chain(&state.unsaved).filter(|note| note.is_dirty()).map(|note| note.path.clone()).collect()
     }
 
     /// Brings the styling up to date after an edit (`reparse`) or a cursor move
@@ -376,12 +534,12 @@ impl Ui {
         let restyle = move || {
             ui.restyle_pending.set(false);
             if ui.reparse_pending.replace(false) {
-                ui.highlighter.apply(&ui.buffer);
+                ui.highlighter.apply(&ui.buffer());
             } else {
-                ui.highlighter.update_hidden(&ui.buffer, false);
+                ui.highlighter.update_hidden(&ui.buffer(), false);
             }
         };
-        if self.buffer.char_count() > LARGE_NOTE_CHARS {
+        if self.buffer().char_count() > LARGE_NOTE_CHARS {
             glib::timeout_add_local_once(LARGE_NOTE_RESTYLE_DELAY, restyle);
         } else {
             // Above redraw and layout priority, so it runs before the frame is drawn.
@@ -399,43 +557,43 @@ impl Ui {
     /// item is empty (see `markdown::list_enter`). Returns `false` to let the text
     /// view insert a plain line break.
     fn enter_in_list(&self) -> bool {
-        if self.state.borrow().open.is_none() || self.buffer.has_selection() {
+        if self.state.borrow().open.is_none() || self.buffer().has_selection() {
             return false;
         }
-        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        let mut line_start = self.buffer.iter_at_offset(cursor.offset());
+        let cursor = self.buffer().iter_at_mark(&self.buffer().get_insert());
+        let mut line_start = self.buffer().iter_at_offset(cursor.offset());
         line_start.set_line_offset(0);
-        let mut line_end = self.buffer.iter_at_offset(cursor.offset());
+        let mut line_end = self.buffer().iter_at_offset(cursor.offset());
         if !line_end.ends_line() {
             line_end.forward_to_line_end();
         }
-        let line = self.buffer.text(&line_start, &line_end, true);
-        let before_cursor = self.buffer.text(&line_start, &cursor, true);
+        let line = self.buffer().text(&line_start, &line_end, true);
+        let before_cursor = self.buffer().text(&line_start, &cursor, true);
         let Some(action) = markdown::list_enter(&line, before_cursor.len()) else {
             return false;
         };
         let line_offset = line_start.offset();
-        self.buffer.begin_user_action();
+        self.buffer().begin_user_action();
         match action {
-            ListEnter::Continue(text) => self.buffer.insert_at_cursor(&text),
+            ListEnter::Continue(text) => self.buffer().insert_at_cursor(&text),
             ListEnter::End(range) => {
                 let chars = |byte: usize| i32::try_from(line[..byte].chars().count()).unwrap_or(0);
-                let mut start = self.buffer.iter_at_offset(line_offset + chars(range.start));
-                let mut end = self.buffer.iter_at_offset(line_offset + chars(range.end));
-                self.buffer.delete(&mut start, &mut end);
+                let mut start = self.buffer().iter_at_offset(line_offset + chars(range.start));
+                let mut end = self.buffer().iter_at_offset(line_offset + chars(range.end));
+                self.buffer().delete(&mut start, &mut end);
             }
         }
-        self.buffer.end_user_action();
-        self.editor.scroll_mark_onscreen(&self.buffer.get_insert());
+        self.buffer().end_user_action();
+        self.editor.scroll_mark_onscreen(&self.buffer().get_insert());
         true
     }
 
     /// Switches between source mode and live preview, keeping the cursor in view.
     fn set_source_mode(self: &Rc<Self>, source: bool) {
         self.source_action.set_state(&source.to_variant());
-        self.highlighter.set_live(&self.buffer, !source);
+        self.highlighter.set_live(&self.buffer(), !source);
         self.editor
-            .scroll_to_mark(&self.buffer.get_insert(), 0.0, false, 0.0, 0.0);
+            .scroll_to_mark(&self.buffer().get_insert(), 0.0, false, 0.0, 0.0);
         if let Some(workspace) = self.persistence.borrow_mut().workspace_mut() {
             workspace.source_mode = source;
         }
@@ -449,7 +607,7 @@ impl Ui {
         };
         let Some(path) = path.as_path().to_str().map(str::to_owned) else { return };
         let text = self.editor_text();
-        let cursor = self.buffer.cursor_position();
+        let cursor = self.buffer().cursor_position();
         // The adjustment's value is the buffer y coordinate at the top of the view.
         // (`iter_at_location` would need an x over text; x = 0 is in the margin.)
         let y = self.editor_scroll.vadjustment().value() as i32;
@@ -479,14 +637,14 @@ impl Ui {
             ),
             None => (0, 0),
         };
-        self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
-        let top = self.buffer.iter_at_offset(top);
-        let mark = match self.buffer.mark(RESTORE_TOP_MARK) {
+        self.buffer().place_cursor(&self.buffer().iter_at_offset(cursor));
+        let top = self.buffer().iter_at_offset(top);
+        let mark = match self.buffer().mark(RESTORE_TOP_MARK) {
             Some(mark) => {
-                self.buffer.move_mark(&mark, &top);
+                self.buffer().move_mark(&mark, &top);
                 mark
             }
-            None => self.buffer.create_mark(Some(RESTORE_TOP_MARK), &top, true),
+            None => self.buffer().create_mark(Some(RESTORE_TOP_MARK), &top, true),
         };
         // Not `scroll_to_mark`: GTK animates that once the editor is visible, and
         // the cover would wait for the animation. `show_when_settled` sets the
@@ -631,41 +789,23 @@ impl Ui {
         window.sidebar_width = sidebar_width;
     }
 
-    fn mark_dirty(&self) {
-        {
-            let mut state = self.state.borrow_mut();
-            if state.loading || state.open.is_none() {
-                return;
-            }
-            state.dirty = true;
-            state.discard_on_close = false;
-        }
-        self.save_action.set_enabled(true);
-    }
-
-    /// Records that the editor content now matches `version` on disk.
+    /// Records that the shown note's text now matches `version` on disk.
     fn mark_saved(&self, version: NoteVersion) {
-        {
-            let mut state = self.state.borrow_mut();
-            if let Some(open) = state.open.as_mut() {
-                open.version = version;
-            }
-            state.dirty = false;
-            state.conflict = None;
+        if let Some(open) = self.state.borrow_mut().open.as_mut() {
+            open.version = version;
+            open.conflict = None;
         }
-        self.save_action.set_enabled(false);
+        self.buffer().set_modified(false);
         self.banner.set_revealed(false);
     }
 
-    /// Saves the open note if it has unsaved edits. Returns `false` if edits remain unsaved.
+    /// Saves the shown note if it has unsaved edits. Returns `false` if edits
+    /// remain unsaved.
     fn save_current(&self) -> bool {
         let (vault, path, version) = {
             let state = self.state.borrow();
-            if !state.dirty {
-                return true;
-            }
             match (&state.vault, &state.open) {
-                (Some(vault), Some(open)) => (vault.clone(), open.path.clone(), open.version),
+                (Some(vault), Some(open)) if open.is_dirty() => (vault.clone(), open.path.clone(), open.version),
                 _ => return true,
             }
         };
@@ -677,7 +817,7 @@ impl Ui {
             Err(VaultError::Conflict(_)) => {
                 // Shows the conflict banner, unless the disk already holds the same text.
                 self.check_open_note();
-                !self.state.borrow().dirty
+                !self.state.borrow().open.as_ref().is_some_and(OpenNote::is_dirty)
             }
             Err(err) => {
                 self.toast(&format!("Could not save “{path}”: {err}"));
@@ -686,11 +826,120 @@ impl Ui {
         }
     }
 
-    fn close_requested(&self) -> glib::Propagation {
-        // A second close after the warning discards the unsaved edits.
-        if !self.save_current() && !self.state.borrow().discard_on_close {
-            self.state.borrow_mut().discard_on_close = true;
-            self.toast("Unsaved edits could not be saved. Close again to discard them.");
+    /// Saves the notes with unsaved edits for which `wanted` is true. Notes not
+    /// shown are dropped once saved. Returns `false` if any edits remain unsaved.
+    fn save_where(&self, wanted: impl Fn(&NotePath) -> bool) -> bool {
+        let shown = self.state.borrow().open.as_ref().map(|open| open.path.clone());
+        let mut saved = shown.is_none_or(|path| !wanted(&path)) || self.save_current();
+        let Some(vault) = self.state.borrow().vault.clone() else { return saved };
+        let pending: Vec<(NotePath, NoteVersion, String)> = self
+            .state
+            .borrow()
+            .unsaved
+            .iter()
+            .filter(|note| note.is_dirty() && wanted(&note.path))
+            .map(|note| (note.path.clone(), note.version, note.text()))
+            .collect();
+        for (path, version, text) in pending {
+            // The disk version when it changed since the note was read, and
+            // whether that is just the same text.
+            let conflict = match vault.write_note(&path, &text, Some(version)) {
+                Ok(_) => None,
+                Err(VaultError::Conflict(_)) => match vault.check_note(&path, version) {
+                    Ok(DiskState::Changed(disk)) if disk.text == text => None,
+                    Ok(DiskState::Changed(disk)) => Some(Some(disk)),
+                    Ok(DiskState::Missing) => Some(None),
+                    Ok(DiskState::Unchanged) | Err(_) => {
+                        self.toast(&format!("Could not save “{path}”."));
+                        saved = false;
+                        continue;
+                    }
+                },
+                Err(err) => {
+                    self.toast(&format!("Could not save “{path}”: {err}"));
+                    saved = false;
+                    continue;
+                }
+            };
+            match conflict {
+                None => {
+                    // Saved: no longer needed in memory. Dropped outside the borrow.
+                    let removed = {
+                        let mut state = self.state.borrow_mut();
+                        let index = state.unsaved.iter().position(|note| note.path == path);
+                        index.map(|index| state.unsaved.remove(index))
+                    };
+                    drop(removed);
+                }
+                Some(disk) => {
+                    if let Some(note) = self.state.borrow_mut().unsaved.iter_mut().find(|note| note.path == path) {
+                        note.conflict = Some(Conflict { disk });
+                    }
+                    self.toast(&format!("“{path}” changed on disk. Open it to resolve the conflict."));
+                    saved = false;
+                }
+            }
+        }
+        self.update_unsaved();
+        saved
+    }
+
+    /// Asks whether to save the notes with unsaved edits, then calls `then`,
+    /// unless the user cancels or saving fails. Calls it at once if there are none.
+    fn confirm_unsaved(self: &Rc<Self>, heading: &str, then: impl Fn() + 'static) {
+        let unsaved = self.unsaved_notes();
+        if unsaved.is_empty() {
+            then();
+            return;
+        }
+        let list: Vec<String> = unsaved.iter().map(|path| format!("• {path}")).collect();
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(format!("These notes have unsaved changes:\n{}", list.join("\n")))
+            .default_response("save")
+            .close_response("cancel")
+            .build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("discard", "Discard"), ("save", "Save All")]);
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        let ui = Rc::clone(self);
+        dialog.connect_response(None, move |_, response| match response {
+            "save" => {
+                if ui.save_where(|_| true) {
+                    then();
+                }
+            }
+            "discard" => {
+                ui.discard_unsaved();
+                then();
+            }
+            _ => {}
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Forgets all unsaved edits; the shown note goes back to its disk version.
+    fn discard_unsaved(&self) {
+        let dropped = std::mem::take(&mut self.state.borrow_mut().unsaved);
+        drop(dropped);
+        let shown = self.state.borrow().open.as_ref().filter(|open| open.is_dirty()).map(|open| open.path.clone());
+        if let Some(path) = shown {
+            let vault = self.state.borrow().vault.clone();
+            match vault.map(|vault| vault.read_note(&path)) {
+                Some(Ok(note)) => self.reload_open_note(note),
+                _ => self.close_open_note(),
+            }
+        }
+        self.update_unsaved();
+    }
+
+    fn close_requested(self: &Rc<Self>) -> glib::Propagation {
+        if !self.state.borrow().close_confirmed && !self.unsaved_notes().is_empty() {
+            let ui = Rc::clone(self);
+            self.confirm_unsaved("Save Changes Before Closing?", move || {
+                ui.state.borrow_mut().close_confirmed = true;
+                ui.window.close();
+            });
             return glib::Propagation::Stop;
         }
         self.record_window();
@@ -699,9 +948,6 @@ impl Ui {
     }
 
     fn choose_vault(self: &Rc<Self>) {
-        if !self.save_current() {
-            return;
-        }
         let dialog = gtk::FileDialog::builder()
             .title("Open Vault Folder")
             .modal(true)
@@ -710,7 +956,12 @@ impl Ui {
         glib::spawn_future_local(async move {
             match dialog.select_folder_future(Some(&ui.window)).await {
                 Ok(folder) => match folder.path() {
-                    Some(path) => ui.load_vault(&path),
+                    Some(path) => {
+                        let next = Rc::clone(&ui);
+                        ui.confirm_unsaved("Save Changes Before Opening Another Vault?", move || {
+                            next.load_vault(&path);
+                        });
+                    }
                     None => ui.toast("Only local folders can be opened as vaults."),
                 },
                 Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
@@ -738,8 +989,8 @@ impl Ui {
                 None
             }
         };
-        let notes = match vault.list_notes() {
-            Ok(notes) => notes,
+        let tree = match vault.scan() {
+            Ok(tree) => tree,
             Err(err) => {
                 self.toast(&format!("Could not open vault: {err}"));
                 return;
@@ -759,31 +1010,33 @@ impl Ui {
             (workspace.source_mode, workspace.open_note.clone())
         };
 
-        {
+        // Unsaved edits were saved or discarded before (`confirm_unsaved`).
+        let previous = {
             let mut state = self.state.borrow_mut();
             state.vault = Some(vault);
             state.watcher = watcher;
-            state.open = None;
-            state.dirty = false;
-            state.conflict = None;
             state.vanished = None;
-            state.discard_on_close = false;
+            (state.open.take(), std::mem::take(&mut state.unsaved))
+        };
+        drop(previous);
+        self.show_blank();
+        if tree.notes.is_empty() {
+            self.toast("This folder contains no Markdown notes yet. Create one with Ctrl+N.");
         }
-        self.replace_text("");
-        self.editor.set_sensitive(false);
-        self.save_action.set_enabled(false);
-        self.banner.set_revealed(false);
-        if notes.is_empty() {
-            self.toast("This folder contains no Markdown notes yet.");
+        self.set_tree(tree);
+        for action in &self.item_actions {
+            action.set_enabled(true);
         }
-        self.set_note_list(notes);
         self.window.set_title(Some(&format!("{title} — Vibemata Notes")));
         self.set_source_mode(source_mode);
-        // Selecting the row opens the note; a note that no longer exists is skipped.
-        // Then type straight into it: the restored cursor is only drawn, and arrow
-        // keys only move it, while the editor has focus (not the note list).
-        if let Some(note) = open_note.and_then(|note| NotePath::new(note).ok()) {
-            self.reselect(Some(&note));
+        // A note that no longer exists is skipped. Then type straight into it: the
+        // restored cursor is only drawn, and arrow keys only move it, while the
+        // editor has focus (not the note tree).
+        let open_note = open_note
+            .and_then(|note| NotePath::new(note).ok())
+            .filter(|note| self.state.borrow().tree.notes.contains(note));
+        if let Some(note) = open_note {
+            self.select_note(note.clone());
             if self.state.borrow().open.as_ref().is_some_and(|open| open.path == note) {
                 self.editor.grab_focus();
             }
@@ -804,90 +1057,139 @@ impl Ui {
         self.check_open_note();
     }
 
-    fn set_note_list(&self, notes: Vec<NotePath>) {
-        while let Some(row) = self.note_list.first_child() {
-            self.note_list.remove(&row);
-        }
-        for note in &notes {
-            let label = gtk::Label::builder()
-                .label(note.to_string())
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .build();
-            self.note_list.append(&label);
-        }
-        let open = {
-            let mut state = self.state.borrow_mut();
-            state.notes = notes;
-            state.open.as_ref().map(|open| open.path.clone())
-        };
-        self.reselect(open.as_ref());
+    /// Shows the vault's folders and notes in the sidebar, keeping the open note
+    /// selected.
+    fn set_tree(&self, tree: VaultTree) {
+        let open = self.state.borrow().open.as_ref().map(|open| open.path.clone());
+        self.sidebar.set_tree(&tree, open.as_ref());
+        self.state.borrow_mut().tree = tree;
     }
 
     fn refresh_note_list(&self) {
         let Some(vault) = self.state.borrow().vault.clone() else { return };
-        match vault.list_notes() {
-            Ok(notes) => {
-                let changed = notes != self.state.borrow().notes;
+        match vault.scan() {
+            Ok(tree) => {
+                let changed = tree != self.state.borrow().tree;
                 if changed {
-                    self.set_note_list(notes);
+                    self.set_tree(tree);
                 }
             }
             Err(err) => self.toast(&format!("Could not list notes: {err}")),
         }
     }
 
-    /// Compares the open note with the disk and reacts to external changes.
+    /// Compares the shown note, and the notes with unsaved edits, with the disk
+    /// and reacts to external changes.
     fn check_open_note(&self) {
+        self.check_unsaved_notes();
         let (vault, path, version, dirty) = {
             let state = self.state.borrow();
             let (Some(vault), Some(open)) = (&state.vault, &state.open) else { return };
-            (vault.clone(), open.path.clone(), open.version, state.dirty)
+            (vault.clone(), open.path.clone(), open.version, open.is_dirty())
         };
         match vault.check_note(&path, version) {
             Ok(DiskState::Unchanged) => {
                 // E.g. the other app reverted its change: nothing left to resolve.
-                self.state.borrow_mut().conflict = None;
+                if let Some(open) = self.state.borrow_mut().open.as_mut() {
+                    open.conflict = None;
+                }
                 self.banner.set_revealed(false);
             }
             Ok(DiskState::Changed(note)) if !dirty => self.reload_open_note(note),
             Ok(DiskState::Changed(note)) if note.text == self.editor_text() => {
                 self.mark_saved(note.version);
             }
-            Ok(DiskState::Changed(note)) => self.set_conflict(&path, Some(note)),
+            Ok(DiskState::Changed(note)) => self.set_conflict(Some(note)),
             Ok(DiskState::Missing) if !dirty => self.close_vanished_note(&path),
-            Ok(DiskState::Missing) => self.set_conflict(&path, None),
+            Ok(DiskState::Missing) => self.set_conflict(None),
             Err(err) => self.toast(&format!("Could not check “{path}”: {err}")),
         }
     }
 
-    /// Loads the disk version of the open note, keeping cursor and scroll position.
+    /// Marks notes with unsaved edits that are not shown as conflicted when they
+    /// changed on disk, or drops them when the disk now holds their text. The
+    /// conflict is shown and resolved when the note is opened.
+    fn check_unsaved_notes(&self) {
+        let Some(vault) = self.state.borrow().vault.clone() else { return };
+        let notes: Vec<(NotePath, NoteVersion, String)> = self
+            .state
+            .borrow()
+            .unsaved
+            .iter()
+            .map(|note| (note.path.clone(), note.version, note.text()))
+            .collect();
+        let mut saved = Vec::new();
+        for (path, version, text) in notes {
+            let conflict = match vault.check_note(&path, version) {
+                Ok(DiskState::Unchanged) | Err(_) => None,
+                Ok(DiskState::Changed(disk)) if disk.text == text => {
+                    saved.push(path);
+                    continue;
+                }
+                Ok(DiskState::Changed(disk)) => Some(Conflict { disk: Some(disk) }),
+                Ok(DiskState::Missing) => Some(Conflict { disk: None }),
+            };
+            if let Some(note) = self.state.borrow_mut().unsaved.iter_mut().find(|note| note.path == path) {
+                note.conflict = conflict;
+            }
+        }
+        if !saved.is_empty() {
+            let removed: Vec<OpenNote> = {
+                let mut state = self.state.borrow_mut();
+                let (removed, kept): (Vec<OpenNote>, Vec<OpenNote>) =
+                    std::mem::take(&mut state.unsaved).into_iter().partition(|note| saved.contains(&note.path));
+                state.unsaved = kept;
+                removed
+            };
+            drop(removed);
+            self.update_unsaved();
+        }
+    }
+
+    /// Loads the disk version of the shown note, keeping cursor and scroll position.
     fn reload_open_note(&self, note: Note) {
-        let cursor = self.buffer.cursor_position();
+        let cursor = self.buffer().cursor_position();
         let adjustment = self.editor_scroll.vadjustment();
         let scroll = adjustment.value();
         self.replace_text(&note.text);
-        self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor));
+        self.buffer().place_cursor(&self.buffer().iter_at_offset(cursor));
         self.mark_saved(note.version);
         // The new text is laid out asynchronously; restore the scroll position afterwards.
         glib::idle_add_local_once(move || adjustment.set_value(scroll));
     }
 
-    fn set_conflict(&self, path: &NotePath, disk: Option<Note>) {
-        let title = match &disk {
-            Some(_) => format!("“{path}” changed on disk while you were editing it."),
-            None => format!("“{path}” was deleted or moved on disk while you were editing it."),
+    fn set_conflict(&self, disk: Option<Note>) {
+        if let Some(open) = self.state.borrow_mut().open.as_mut() {
+            open.conflict = Some(Conflict { disk });
+        }
+        self.show_conflict_banner();
+    }
+
+    /// Shows or hides the conflict banner for the shown note.
+    fn show_conflict_banner(&self) {
+        let title = {
+            let state = self.state.borrow();
+            state.open.as_ref().and_then(|open| {
+                let conflict = open.conflict.as_ref()?;
+                let path = &open.path;
+                Some(match conflict.disk {
+                    Some(_) => format!("“{path}” changed on disk while you were editing it."),
+                    None => format!("“{path}” was deleted or moved on disk while you were editing it."),
+                })
+            })
         };
-        self.state.borrow_mut().conflict = Some(Conflict { disk });
-        self.banner.set_title(&title);
-        self.banner.set_revealed(true);
+        if let Some(title) = &title {
+            self.banner.set_title(title);
+        }
+        self.banner.set_revealed(title.is_some());
     }
 
     fn show_conflict_dialog(self: &Rc<Self>) {
         self.check_open_note(); // Show the latest disk state.
         let (path, disk) = {
             let state = self.state.borrow();
-            let (Some(open), Some(conflict)) = (&state.open, &state.conflict) else { return };
+            let Some(open) = &state.open else { return };
+            let Some(conflict) = &open.conflict else { return };
             (open.path.clone(), conflict.disk.as_ref().map(|note| note.text.clone()))
         };
         let ui = Rc::clone(self);
@@ -903,10 +1205,8 @@ impl Ui {
     fn resolve_conflict(&self, choice: Resolution) {
         let (vault, path, disk_version) = {
             let state = self.state.borrow();
-            let (Some(vault), Some(open), Some(conflict)) = (&state.vault, &state.open, &state.conflict)
-            else {
-                return;
-            };
+            let (Some(vault), Some(open)) = (&state.vault, &state.open) else { return };
+            let Some(conflict) = &open.conflict else { return };
             (vault.clone(), open.path.clone(), conflict.disk.as_ref().map(|note| note.version))
         };
         let mine = self.editor_text();
@@ -935,18 +1235,22 @@ impl Ui {
         }
     }
 
+    /// Closes the shown note, dropping any unsaved edits to it.
     fn close_open_note(&self) {
-        {
-            let mut state = self.state.borrow_mut();
-            state.open = None;
-            state.dirty = false;
-            state.conflict = None;
-        }
-        self.replace_text("");
+        let closed = self.state.borrow_mut().open.take();
+        self.show_blank();
+        drop(closed);
+        self.sidebar.reveal(None);
+        self.update_unsaved();
+    }
+
+    /// Shows the empty, read-only editor of "no note open".
+    fn show_blank(&self) {
+        self.editor.set_buffer(Some(&self.blank));
+        self.highlighter.apply(&self.blank);
         self.editor.set_sensitive(false);
         self.save_action.set_enabled(false);
         self.banner.set_revealed(false);
-        self.note_list.unselect_all();
     }
 
     /// Closes a clean note that disappeared from disk, offering to restore it.
@@ -965,7 +1269,7 @@ impl Ui {
         );
     }
 
-    fn restore_vanished(&self) {
+    fn restore_vanished(self: &Rc<Self>) {
         let (vault, vanished) = {
             let mut state = self.state.borrow_mut();
             (state.vault.clone(), state.vanished.take())
@@ -979,60 +1283,82 @@ impl Ui {
         match restored {
             Ok(path) => {
                 self.refresh_note_list();
-                self.reselect(Some(&path));
+                self.select_note(path);
             }
             Err(err) => self.toast(&format!("Could not restore the note: {err}")),
         }
     }
 
-    fn select_note(self: &Rc<Self>, index: i32) {
-        let Ok(index) = usize::try_from(index) else { return };
-        let (vault, path, previous) = {
+    /// Shows `path` in the editor and selects it in the sidebar. The note left
+    /// keeps its unsaved edits, undo history included; nothing is saved.
+    fn select_note(self: &Rc<Self>, path: NotePath) {
+        let (vault, previous) = {
             let state = self.state.borrow();
             let Some(vault) = state.vault.clone() else { return };
-            let Some(path) = state.notes.get(index).cloned() else { return };
-            (vault, path, state.open.as_ref().map(|open| open.path.clone()))
+            (vault, state.open.as_ref().map(|open| open.path.clone()))
         };
         if previous.as_ref() == Some(&path) {
+            self.sidebar.reveal(Some(&path));
             return;
         }
-        if !self.save_current() {
-            self.reselect(previous.as_ref());
-            return;
-        }
-        let note = match vault.read_note(&path) {
-            Ok(note) => note,
-            Err(err) => {
-                self.toast(&format!("Could not open “{path}”: {err}"));
-                self.reselect(previous.as_ref());
-                return;
-            }
+        // Its unsaved edits, if it has any, or else its text on disk.
+        let kept = {
+            let mut state = self.state.borrow_mut();
+            let index = state.unsaved.iter().position(|note| note.path == path);
+            index.map(|index| state.unsaved.remove(index))
         };
+        let had_unsaved = kept.is_some();
+        let note = match kept {
+            Some(note) => note,
+            None => match vault.read_note(&path) {
+                Ok(disk) => {
+                    let buffer = self.new_buffer();
+                    self.fill_buffer(&buffer, &disk.text);
+                    OpenNote { path: path.clone(), version: disk.version, buffer, conflict: None }
+                }
+                Err(err) => {
+                    self.toast(&format!("Could not open “{path}”: {err}"));
+                    self.sidebar.reveal(previous.as_ref());
+                    return;
+                }
+            },
+        };
+        let text = note.text();
+        let buffer = note.buffer.clone();
 
-        profile::note(|| format!("open {path}: {} bytes", note.text.len()));
+        profile::note(|| format!("open {path}: {} bytes", text.len()));
         // Keep where the user was in the note being left.
         profile::time("record previous position", || self.record_position());
         profile::time("cover editor", || self.cover_editor());
-        profile::time("replace text (set + style)", || self.replace_text(&note.text));
-        profile::time("restore position", || self.restore_position(&path, &note.text));
-        self.state.borrow_mut().open = Some(OpenNote { path, version: note.version });
-        self.mark_saved(note.version);
-        self.editor.set_sensitive(true);
-        self.schedule_state_save();
-    }
-
-    /// Moves the sidebar selection to `path`, or clears it.
-    fn reselect(&self, path: Option<&NotePath>) {
-        let index = {
-            let state = self.state.borrow();
-            path.and_then(|p| state.notes.iter().position(|n| n == p))
+        // The note left stays in memory only if it has unsaved edits.
+        let left = {
+            let mut state = self.state.borrow_mut();
+            let left = state.open.replace(note);
+            match left {
+                Some(left) if left.is_dirty() => {
+                    state.unsaved.push(left);
+                    None
+                }
+                left => left,
+            }
         };
-        match index
-            .and_then(|i| i32::try_from(i).ok())
-            .and_then(|i| self.note_list.row_at_index(i))
-        {
-            Some(row) => self.note_list.select_row(Some(&row)),
-            None => self.note_list.unselect_all(),
+        drop(left);
+        // Swapping buffers while scrolled down left the new text drawn out of view
+        // (suspected stale scroll offset in GTK); `restore_position` scrolls the
+        // new note to its place afterwards.
+        self.editor_scroll.vadjustment().set_value(0.0);
+        self.editor.set_buffer(Some(&buffer));
+        // Style at once, so the note never shows unstyled.
+        profile::time("style", || self.highlighter.apply(&buffer));
+        profile::time("restore position", || self.restore_position(&path, &text));
+        self.sidebar.reveal(Some(&path));
+        self.editor.set_sensitive(true);
+        self.show_conflict_banner();
+        self.update_unsaved();
+        if had_unsaved {
+            // It may have changed on disk while it was not shown.
+            self.check_open_note();
         }
+        self.schedule_state_save();
     }
 }

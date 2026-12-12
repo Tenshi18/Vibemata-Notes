@@ -47,6 +47,12 @@ pub struct Highlighter {
     /// Paints task markers and bullets in the background colour under their
     /// overlays. Highest priority.
     ghost: gtk::TextTag,
+    /// Under a checkbox: shrinks the bullet before the task marker to almost no
+    /// width. Not invisible: GTK reported positions after invisible text wrongly.
+    squeeze: gtk::TextTag,
+    /// Under a checkbox: the task marker in smaller, regular monospace instead of
+    /// bold, so task text starts close to where bullet text does.
+    task_font: gtk::TextTag,
     editor: gtk::TextView,
     overlays: Overlays,
     live: Cell<bool>,
@@ -162,6 +168,15 @@ impl Highlighter {
         // colour does not work: GTK draws alpha 0 as opaque, and a tiny alpha
         // stopped all text from being drawn.
         let ghost = gtk::TextTag::new(None);
+        let squeeze = gtk::TextTag::builder().scale(0.01).build();
+        // Monospace, so `[ ]` and `[x]` are equally wide and checking a task
+        // does not shift its text; smaller than body text, so it is only slightly
+        // wider than the checkbox.
+        let task_font = gtk::TextTag::builder()
+            .family("monospace")
+            .weight(400)
+            .scale(0.75)
+            .build();
 
         let tag_table = buffer.tag_table();
         for tag in [&block_quote, &table, &code_block, &front_matter, &html]
@@ -183,6 +198,8 @@ impl Highlighter {
                 &markup,
                 &hidden,
                 &ghost,
+                &squeeze,
+                &task_font,
             ])
         {
             tag_table.add(tag);
@@ -210,6 +227,8 @@ impl Highlighter {
             markup,
             hidden,
             ghost,
+            squeeze,
+            task_font,
             overlays: Overlays::new(editor),
             editor: editor.clone(),
             live: Cell::new(live),
@@ -325,22 +344,28 @@ impl Highlighter {
                 _ => !live || (c.element.start <= to && c.element.end >= from),
             })
             .collect();
-        let set_concealed = |c: &Concealed, conceal: bool| {
-            let tag = match &c.kind {
-                Conceal::Hide => &self.hidden,
-                Conceal::Checkbox { .. } | Conceal::Bullet => &self.ghost,
-            };
-            let (start, end) = (buffer.iter_at_offset(c.range.start), buffer.iter_at_offset(c.range.end));
-            if conceal {
+        let set_tag = |tag: &gtk::TextTag, range: &Range<i32>, on: bool| {
+            let (start, end) = (buffer.iter_at_offset(range.start), buffer.iter_at_offset(range.end));
+            if on {
                 buffer.apply_tag(tag, &start, &end);
             } else {
                 buffer.remove_tag(tag, &start, &end);
             }
         };
+        let set_concealed = |c: &Concealed, conceal: bool| match &c.kind {
+            Conceal::Hide => set_tag(&self.hidden, &c.range, conceal),
+            Conceal::Bullet => set_tag(&self.ghost, &c.range, conceal),
+            Conceal::Checkbox { marker, .. } => {
+                set_tag(&self.ghost, &c.range, conceal);
+                set_tag(&self.squeeze, &(c.range.start..marker.start), conceal);
+                set_tag(&self.task_font, marker, conceal);
+            }
+        };
         if force || previous.len() != shown.len() {
             let (start, end) = buffer.bounds();
-            buffer.remove_tag(&self.hidden, &start, &end);
-            buffer.remove_tag(&self.ghost, &start, &end);
+            for tag in [&self.hidden, &self.ghost, &self.squeeze, &self.task_font] {
+                buffer.remove_tag(tag, &start, &end);
+            }
             for (c, _) in concealed.iter().zip(&shown).filter(|(_, shown)| !**shown) {
                 set_concealed(c, true);
             }

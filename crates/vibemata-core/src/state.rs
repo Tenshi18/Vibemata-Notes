@@ -107,6 +107,53 @@ impl WorkspaceState {
         self.notes.iter().find(|note| note.path == path)
     }
 
+    /// Follows a renamed or moved note: its position and, if it was open, the
+    /// open note.
+    pub fn rename_note(&mut self, from: &str, to: &str) {
+        self.notes.retain(|note| note.path != to);
+        for note in &mut self.notes {
+            if note.path == from {
+                note.path = to.to_string();
+            }
+        }
+        if self.open_note.as_deref() == Some(from) {
+            self.open_note = Some(to.to_string());
+        }
+    }
+
+    /// Follows a renamed or moved folder: the notes inside it.
+    pub fn rename_folder(&mut self, from: &str, to: &str) {
+        let moved = |path: &str| {
+            let rest = path.strip_prefix(from)?.strip_prefix('/')?;
+            Some(format!("{to}/{rest}"))
+        };
+        for note in &mut self.notes {
+            if let Some(path) = moved(&note.path) {
+                note.path = path;
+            }
+        }
+        if let Some(path) = self.open_note.as_deref().and_then(moved) {
+            self.open_note = Some(path);
+        }
+    }
+
+    /// Forgets a deleted note.
+    pub fn forget_note(&mut self, path: &str) {
+        self.notes.retain(|note| note.path != path);
+        if self.open_note.as_deref() == Some(path) {
+            self.open_note = None;
+        }
+    }
+
+    /// Forgets the notes of a deleted folder.
+    pub fn forget_folder(&mut self, folder: &str) {
+        let inside = |path: &str| path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
+        self.notes.retain(|note| !inside(&note.path));
+        if self.open_note.as_deref().is_some_and(inside) {
+            self.open_note = None;
+        }
+    }
+
     /// Records a position, keeping only the most recent notes.
     pub fn remember(&mut self, position: NotePosition) {
         self.notes.retain(|note| note.path != position.path);
@@ -245,6 +292,31 @@ mod tests {
         assert_eq!(workspace.notes.len(), MAX_REMEMBERED_NOTES);
         assert_eq!(workspace.position("204.md").map(|p| p.cursor), Some(204));
         assert!(workspace.position("0.md").is_none());
+    }
+
+    #[test]
+    fn renamed_and_deleted_notes_are_followed() {
+        let mut workspace = WorkspaceState { open_note: Some("a.md".into()), ..Default::default() };
+        workspace.remember(NotePosition { path: "a.md".into(), cursor: 5, top: 0 });
+        workspace.rename_note("a.md", "x/b.md");
+        assert_eq!(workspace.open_note.as_deref(), Some("x/b.md"));
+        assert_eq!(workspace.position("x/b.md").map(|p| p.cursor), Some(5));
+        workspace.forget_note("x/b.md");
+        assert!(workspace.open_note.is_none() && workspace.notes.is_empty());
+    }
+
+    #[test]
+    fn renamed_and_deleted_folders_are_followed() {
+        let mut workspace = WorkspaceState { open_note: Some("x/y/a.md".into()), ..Default::default() };
+        for path in ["x/y/a.md", "xy/b.md", "c.md"] {
+            workspace.remember(NotePosition { path: path.into(), cursor: 0, top: 0 });
+        }
+        workspace.rename_folder("x", "z/x");
+        assert_eq!(workspace.open_note.as_deref(), Some("z/x/y/a.md"));
+        assert!(workspace.position("z/x/y/a.md").is_some() && workspace.position("xy/b.md").is_some());
+        workspace.forget_folder("z");
+        assert!(workspace.open_note.is_none());
+        assert_eq!(workspace.notes.len(), 2);
     }
 
     #[test]
