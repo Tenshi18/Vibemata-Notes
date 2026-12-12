@@ -1,4 +1,4 @@
-# Vibemata Notes
+# Vibemata Notes (WIP)
 
 A privacy-first, local-first personal knowledge management app for Linux (GTK 4/libadwaita) and Android (Jetpack Compose). It works on a shared Rust core and keeps notes as plain Markdown files.
 
