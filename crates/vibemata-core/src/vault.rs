@@ -12,6 +12,9 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 pub enum VaultError {
@@ -224,6 +227,33 @@ impl fmt::Display for NotePath {
     }
 }
 
+/// A visible regular file, from [`Vault::list_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultFile {
+    /// Vault-relative.
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+}
+
+/// Size and modification time of a file, to tell whether it may have changed
+/// since it was last read without reading it again (as Git's index does).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub size: u64,
+    /// Nanoseconds since the Unix epoch; 0 if the file system does not say.
+    pub modified_ns: i128,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        let modified_ns = meta.modified().ok().map_or(0, |time| match time.duration_since(UNIX_EPOCH) {
+            Ok(after) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
+            Err(before) => -i128::try_from(before.duration().as_nanos()).unwrap_or(i128::MAX),
+        });
+        Self { size: meta.len(), modified_ns }
+    }
+}
+
 /// Identifies the exact content of a note as read, for detecting concurrent changes.
 /// Only meaningful within one process; never persist it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,29 +317,84 @@ impl Vault {
     pub fn scan(&self) -> Result<VaultTree, VaultError> {
         let mut folders = Vec::new();
         let mut notes = Vec::new();
-        let mut pending = vec![PathBuf::new()];
+        self.walk(Path::new(""), |relative, entry| {
+            let file_type = entry.file_type().map_err(|e| io_error(&entry.path(), e))?;
+            if file_type.is_dir() {
+                folders.push(FolderPath(relative));
+            } else if file_type.is_file() && has_note_extension(&relative) {
+                notes.push(NotePath(relative));
+            }
+            Ok(())
+        })?;
+        folders.sort();
+        notes.sort();
+        Ok(VaultTree { folders, notes })
+    }
+
+    /// Lists the visible regular files (notes and attachments) at or below
+    /// `under`, a vault-relative path; `""` is the whole vault. A path that does
+    /// not exist (any more) has no files. Sorted by path.
+    pub fn list_files(&self, under: &Path) -> Result<Vec<VaultFile>, VaultError> {
+        let under = FolderPath::new(under)?;
+        let path = self.checked(under.as_path())?;
+        let mut files = Vec::new();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                files.push(VaultFile { path: under.0, stamp: FileStamp::of(&meta) });
+            }
+            Ok(meta) if meta.is_dir() => {
+                self.walk(under.as_path(), |relative, entry| {
+                    let meta = match entry.metadata() {
+                        Ok(meta) => meta,
+                        // Removed while listing.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(e) => return Err(io_error(&entry.path(), e)),
+                    };
+                    if meta.is_file() {
+                        files.push(VaultFile { path: relative, stamp: FileStamp::of(&meta) });
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(&path, e)),
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// Calls `visit` with the vault-relative path and entry of everything visible
+    /// below the folder `start`, recursing into folders. Hidden entries are
+    /// skipped; symbolic links are reported but not followed (`DirEntry::file_type`
+    /// does not follow them). A folder removed while walking is skipped.
+    fn walk(
+        &self,
+        start: &Path,
+        mut visit: impl FnMut(PathBuf, &fs::DirEntry) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        let mut pending = vec![start.to_path_buf()];
         while let Some(relative_dir) = pending.pop() {
             let dir = self.root.join(&relative_dir);
-            for entry in fs::read_dir(&dir).map_err(|e| io_error(&dir, e))? {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && relative_dir != start => continue,
+                Err(e) => return Err(io_error(&dir, e)),
+            };
+            for entry in entries {
                 let entry = entry.map_err(|e| io_error(&dir, e))?;
                 let name = entry.file_name();
                 if is_hidden(&name) {
                     continue;
                 }
-                // `file_type` does not follow symlinks, so links are neither files nor dirs here.
-                let file_type = entry.file_type().map_err(|e| io_error(&entry.path(), e))?;
                 let relative = relative_dir.join(&name);
-                if file_type.is_dir() {
-                    folders.push(FolderPath(relative.clone()));
-                    pending.push(relative);
-                } else if file_type.is_file() && has_note_extension(&relative) {
-                    notes.push(NotePath(relative));
+                if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    pending.push(relative.clone());
                 }
+                visit(relative, &entry)?;
             }
         }
-        folders.sort();
-        notes.sort();
-        Ok(VaultTree { folders, notes })
+        Ok(())
     }
 
     pub fn read_note(&self, note: &NotePath) -> Result<Note, VaultError> {
@@ -582,6 +667,27 @@ mod tests {
         let tree = Vault::open(dir.path()).unwrap().scan().unwrap();
         assert_eq!(tree.folders, [FolderPath::new("a").unwrap(), FolderPath::new("a/empty").unwrap()]);
         assert_eq!(tree.notes, [NotePath::new("a/n.md").unwrap()]);
+    }
+
+    #[test]
+    fn list_files_reports_visible_files_below_a_path() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::create_dir_all(dir.path().join(".obsidian")).unwrap();
+        fs::write(dir.path().join("a/n.md"), "12345").unwrap();
+        fs::write(dir.path().join("a/b/img.png"), "").unwrap();
+        fs::write(dir.path().join(".obsidian/x.json"), "").unwrap();
+        fs::write(dir.path().join("top.md"), "").unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let paths = |under: &str| -> Vec<PathBuf> {
+            vault.list_files(Path::new(under)).unwrap().into_iter().map(|file| file.path).collect()
+        };
+        assert_eq!(paths(""), [PathBuf::from("a/b/img.png"), PathBuf::from("a/n.md"), PathBuf::from("top.md")]);
+        assert_eq!(paths("a/b"), [PathBuf::from("a/b/img.png")]);
+        assert_eq!(paths("top.md"), [PathBuf::from("top.md")]);
+        assert!(paths("gone").is_empty());
+        assert_eq!(vault.list_files(Path::new("a/n.md")).unwrap()[0].stamp.size, 5);
+        assert!(vault.list_files(Path::new("../x")).is_err());
     }
 
     #[test]

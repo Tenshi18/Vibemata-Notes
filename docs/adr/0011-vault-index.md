@@ -25,7 +25,7 @@ The vault format (`docs/vault-format.md`) already defines tags, front matter and
   - **Headings:** level, text, and the byte range in the note.
   - **Block IDs:** `^id` at the end of a paragraph or list item.
   - **Links:** every wiki-link, embed and Markdown link (or image) outside code, math and HTML. Each is stored as written, with its kind (link or embed), target, subpath (`#Heading`, `#^block`), label and byte range. Links are not resolved at this stage.
-- **Per file:** every visible file in the vault, notes and attachments, by path, with its size, modification time and a content hash for notes. `Vault::scan` reports attachments as well.
+- **Per file:** every visible file in the vault, notes and attachments, by path, with its size and modification time (`Vault::list_files`).
 - **Not indexed yet:** full note text. Full-text search and unlinked mentions get their own ADR (search engine, storage).
 
 ### Link resolution
@@ -58,7 +58,7 @@ The vault format (`docs/vault-format.md`) already defines tags, front matter and
   - Encrypted vaults will protect it like their other caches (§6); until then, it holds the same plaintext as the vault.
 - **On opening a vault:** the snapshot is loaded, then every file is checked like a Git index:
   - Size and modification time unchanged: kept.
-  - Changed: re-read and re-hashed; re-parsed only if the hash changed.
+  - Changed: re-read and re-parsed. Parsing one note is cheap, so no content hash is kept to avoid it.
   - New and deleted files are added and removed.
 
   This runs on a worker thread inside the app, so the window stays responsive. The thread ends when the pass is done. Editing works meanwhile; features that need the index show that it is still being built.

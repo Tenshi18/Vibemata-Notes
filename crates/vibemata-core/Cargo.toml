@@ -9,9 +9,11 @@ publish.workspace = true
 # The core must never depend on a UI toolkit (ADR-0001).
 [dependencies]
 notify = "9.0.0"
+nucleo-matcher = "0.3.1"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+unicode-normalization = "0.1.26"
 yaml-rust2 = "0.13.2"
 
 [lints]
