@@ -11,10 +11,12 @@
 
 mod conflict;
 mod highlight;
+mod indexing;
 mod manage;
 mod overlays;
 mod profile;
 mod sidebar;
+mod switcher;
 mod workspace;
 
 use std::cell::{Cell, RefCell};
@@ -24,10 +26,11 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+use vibemata_core::index::VaultIndex;
 use vibemata_core::markdown::{self, ListEnter};
 use vibemata_core::state::NotePosition;
 use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError, VaultTree};
-use vibemata_core::watch::VaultWatcher;
+use vibemata_core::watch::{VaultChanges, VaultWatcher};
 
 use crate::conflict::Resolution;
 use crate::highlight::Highlighter;
@@ -105,6 +108,9 @@ struct AppState {
     close_confirmed: bool,
     /// A clean note that was closed because it vanished from disk, for "Restore".
     vanished: Option<(NotePath, String)>,
+    /// The vault index (ADR-0011); `None` until the first build is done.
+    index: Option<VaultIndex>,
+    indexing: indexing::Indexing,
 }
 
 /// Widgets plus state. Held by signal closures for the lifetime of the single window.
@@ -134,6 +140,10 @@ struct Ui {
     /// Incremented for each loaded note, so a stale `show_when_settled` callback
     /// stops without showing the editor.
     load_generation: Rc<Cell<u32>>,
+    /// Give the editor the focus once the note being loaded is shown, so the
+    /// focused editor (its cursor, its input method) does not change while the
+    /// note settles under the cover (`cover_editor`).
+    focus_when_shown: Rc<Cell<bool>>,
     // Never hold a borrow across a GTK call that can emit signals (set_text,
     // select_row, remove, ...): the handlers borrow this again.
     state: RefCell<AppState>,
@@ -243,6 +253,13 @@ fn build_window(app: &adw::Application) {
     header.pack_start(&open_button);
     header.pack_start(&new_note_button);
     header.pack_start(&new_folder_button);
+    header.pack_start(
+        &gtk::Button::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Go to Note (Ctrl+P)")
+            .action_name("win.go-to-note")
+            .build(),
+    );
     header.pack_end(&menu_button);
     header.pack_end(&save_button);
     header.pack_end(&source_button);
@@ -285,6 +302,9 @@ fn build_window(app: &adw::Application) {
         action
     });
     app.set_accels_for_action("win.rename", &["F2"]);
+    let go_to_note_action = gio::SimpleAction::new("go-to-note", None);
+    window.add_action(&go_to_note_action);
+    app.set_accels_for_action("win.go-to-note", &["<Control>p"]);
 
     // Only a starting size: tiling and scrolling window managers decide it.
     let persistence = Persistence::load();
@@ -322,6 +342,7 @@ fn build_window(app: &adw::Application) {
         persistence: RefCell::new(persistence),
         state_save_pending: Cell::new(false),
         load_generation: Rc::default(),
+        focus_when_shown: Rc::default(),
         state: RefCell::default(),
     });
 
@@ -375,6 +396,10 @@ fn build_window(app: &adw::Application) {
     new_note_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| ui.new_note()
+    });
+    go_to_note_action.connect_activate({
+        let ui = Rc::clone(&ui);
+        move |_, _| ui.go_to_note()
     });
     new_folder_action.connect_activate({
         let ui = Rc::clone(&ui);
@@ -691,6 +716,7 @@ impl Ui {
         let generation = self.load_generation.get().wrapping_add(1);
         self.load_generation.set(generation);
         let current = Rc::clone(&self.load_generation);
+        let focus_when_shown = Rc::clone(&self.focus_when_shown);
         let cover = self.cover.clone();
         let overlays_settled = self.highlighter.overlays_settled_probe();
         let started = std::time::Instant::now();
@@ -744,6 +770,9 @@ impl Ui {
                 editor.set_opacity(1.0);
                 cover.set_visible(false);
                 cover.set_paintable(None::<&gtk::gdk::Paintable>);
+                if focus_when_shown.take() {
+                    editor.grab_focus();
+                }
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
@@ -1019,6 +1048,7 @@ impl Ui {
             (state.open.take(), std::mem::take(&mut state.unsaved))
         };
         drop(previous);
+        self.index_new_vault();
         self.show_blank();
         if tree.notes.is_empty() {
             self.toast("This folder contains no Markdown notes yet. Create one with Ctrl+N.");
@@ -1036,25 +1066,23 @@ impl Ui {
             .and_then(|note| NotePath::new(note).ok())
             .filter(|note| self.state.borrow().tree.notes.contains(note));
         if let Some(note) = open_note {
-            self.select_note(note.clone());
-            if self.state.borrow().open.as_ref().is_some_and(|open| open.path == note) {
-                self.editor.grab_focus();
-            }
+            self.open_note_focused(note);
         }
         self.persistence.borrow().save();
 
         // Ends when the watcher is dropped (e.g. another vault is opened).
         let ui = Rc::clone(self);
         glib::spawn_future_local(async move {
-            while receiver.recv().await.is_ok() {
-                ui.on_vault_changed();
+            while let Ok(changes) = receiver.recv().await {
+                ui.on_vault_changed(&changes);
             }
         });
     }
 
-    fn on_vault_changed(&self) {
+    fn on_vault_changed(self: &Rc<Self>, changes: &VaultChanges) {
         self.refresh_note_list();
         self.check_open_note();
+        self.index_changes(changes);
     }
 
     /// Shows the vault's folders and notes in the sidebar, keeping the open note
@@ -1289,6 +1317,21 @@ impl Ui {
         }
     }
 
+    /// Shows `path` like [`Ui::select_note`] and puts the cursor in the editor
+    /// once the note is shown.
+    fn open_note_focused(self: &Rc<Self>, path: NotePath) {
+        let generation = self.load_generation.get();
+        self.focus_when_shown.set(true);
+        self.select_note(path.clone());
+        if self.load_generation.get() == generation {
+            // Nothing was loaded: already shown, or it could not be read.
+            self.focus_when_shown.set(false);
+            if self.state.borrow().open.as_ref().is_some_and(|open| open.path == path) {
+                self.editor.grab_focus();
+            }
+        }
+    }
+
     /// Shows `path` in the editor and selects it in the sidebar. The note left
     /// keeps its unsaved edits, undo history included; nothing is saved.
     fn select_note(self: &Rc<Self>, path: NotePath) {
@@ -1330,6 +1373,12 @@ impl Ui {
         // Keep where the user was in the note being left.
         profile::time("record previous position", || self.record_position());
         profile::time("cover editor", || self.cover_editor());
+        // Not focused during the switch (see `focus_when_shown`); the focus
+        // comes back once the note is shown.
+        if self.editor.has_focus() {
+            self.focus_when_shown.set(true);
+            GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        }
         // The note left stays in memory only if it has unsaved edits.
         let left = {
             let mut state = self.state.borrow_mut();

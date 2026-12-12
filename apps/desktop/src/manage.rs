@@ -97,8 +97,7 @@ impl Ui {
         match vault.write_note(&path, "", None) {
             Ok(_) => {
                 self.refresh_note_list();
-                self.select_note(path);
-                self.editor.grab_focus();
+                self.open_note_focused(path);
             }
             Err(VaultError::Conflict(_)) => self.toast(&format!("“{path}” already exists.")),
             Err(err) => self.toast(&format!("Could not create “{path}”: {err}")),
