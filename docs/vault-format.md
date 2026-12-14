@@ -53,6 +53,7 @@ The app always reads both forms below. Which form it writes is a vault setting (
 - Optional. It is created only when the user changes a vault setting.
 - `vault.toml` contains `format_version`, `link_style` and `attachment_folder`.
 - Only portable settings belong here. Caches, indexes and history live outside the vault (ADR-0002).
+- Encrypted vaults have a different layout, described in `docs/encrypted-vault-format.md` (ADR-0012).
 
 ## Open questions
 
