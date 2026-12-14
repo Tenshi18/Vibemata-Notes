@@ -19,7 +19,7 @@ All vault content is accessed through `vibemata_core::vault::Vault`. UI code nev
   - Writes must state the version they expect. On a mismatch, the write returns `Conflict` and the file is not touched.
   - Creating a note requires that it does not exist yet.
 - **Strict UTF-8:** non-UTF-8 files are refused, not lossily converted. A lossy conversion would corrupt the file on save. The byte-order mark and line endings are preserved.
-- **Encryption-ready:** the `Vault` API will gain a storage-backend abstraction (plaintext or encrypted) without any change to callers.
+- **Encryption-ready:** the `Vault` API will gain a storage-backend abstraction (plaintext or encrypted) without any change to callers. ADR-0012 defines the encrypted backend.
 
 ## Consequences
 

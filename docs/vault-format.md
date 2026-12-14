@@ -1,6 +1,6 @@
 # Vault format (draft)
 
-Status: **Draft**. This document is the public specification required by Requirements §3. Both clients must follow it exactly. Encrypted vaults will be specified in a separate document.
+Status: **Draft**. This document is the public specification required by Requirements §3. Both clients must follow it exactly. Encrypted vaults will be specified in a separate document, `docs/encrypted-vault-format.md` (ADR-0012).
 
 ## 1. Vault
 
