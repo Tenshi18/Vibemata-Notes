@@ -53,7 +53,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    fn to_byte(self) -> u8 {
+    pub(crate) fn to_byte(self) -> u8 {
         match self {
             Self::Note => 1,
             Self::Attachment => 2,
@@ -62,7 +62,7 @@ impl ObjectKind {
         }
     }
 
-    fn from_byte(byte: u8) -> Option<Self> {
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
         Some(match byte {
             1 => Self::Note,
             2 => Self::Attachment,
