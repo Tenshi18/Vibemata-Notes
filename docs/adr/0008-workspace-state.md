@@ -53,5 +53,5 @@ The Android app needs the same behaviour from the shared core.
 
 - Restarting the app restores the last vault, its open note and its editor mode. Every note reopens at the last cursor position and top line.
 - Deleting `~/.local/state/vibemata` resets everything without touching any vault.
-- State files reveal vault paths and note file names in plaintext. Encrypted vaults (Requirements §6) will need to encrypt the workspace file or store less in it. This must be decided with the encryption design.
+- State files reveal vault paths and note file names in plaintext. For encrypted vaults, ADR-0012 encrypts the workspace file with a key derived from the vault's master key. The vault's own folder path stays visible.
 - Android will use the same core module with its app-private directory.

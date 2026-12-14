@@ -58,7 +58,7 @@ The vault format (`docs/vault-format.md`) already defines tags, front matter and
   - Any version mismatch or decoding error discards it and rebuilds; the cache can always be rebuilt. The problem is reported on stderr, as for state files (ADR-0008).
   - The worker thread loads it before the first indexing pass and saves it after every pass. It is not rewritten for each small update while the app runs: a slightly older snapshot only means that a few more changed files are read on the next opening.
   - **Racy stamps:** a file changed twice within the timestamp's resolution, around the time the snapshot was written, could keep the same size and time. Stamps within 2 seconds of the snapshot's write time are therefore not trusted, and those files are read again, as Git does with "racily clean" entries.
-  - Encrypted vaults will protect it like their other caches (§6); until then, it holds the same plaintext as the vault.
+  - For encrypted vaults it is encrypted like their other caches (ADR-0012). For plaintext vaults it holds the same plaintext as the vault.
 - **On opening a vault:** the snapshot is loaded, then every file is checked like a Git index:
   - Size and modification time unchanged: kept.
   - Changed: re-read and re-parsed. Parsing one note is cheap, so no content hash is kept to avoid it.
