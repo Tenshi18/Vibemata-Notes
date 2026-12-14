@@ -1,0 +1,52 @@
+# Fuzz targets for the parsers of untrusted input (Requirements §1).
+# Run with nightly: `cargo +nightly fuzz run <target>` from the repository root.
+[package]
+name = "vibemata-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+vibemata-core = { path = "../crates/vibemata-core", features = ["fuzzing"] }
+
+# Not part of the main workspace (see its `exclude`).
+[workspace]
+
+[[bin]]
+name = "object_header"
+path = "fuzz_targets/object_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_metadata"
+path = "fuzz_targets/object_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_round_trip"
+path = "fuzz_targets/object_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false

@@ -7,7 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 
 # The core must never depend on a UI toolkit (ADR-0001).
+[features]
+# Exposes helpers for the fuzz targets in `fuzz/`.
+fuzzing = []
+
 [dependencies]
+# Encryption (ADR-0012): pure-Rust RustCrypto crates only.
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+data-encoding = "2.11.1"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+sha2 = "0.11.3"
+zeroize = "1.9.2"
 notify = "9.0.0"
 nucleo-matcher = "0.3.1"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
