@@ -4,6 +4,10 @@
 //! (hidden entries and read-only accesses are ignored), coalesced, and delivered as
 //! one [`VaultChanges`] batch per burst. Consumers then re-check the files they care
 //! about instead of trusting event kinds, which differ between editors and platforms.
+//!
+//! In an encrypted vault, events name object files. After each burst the object tree
+//! is refreshed, and the vault paths that appeared, disappeared or changed are
+//! reported instead (ADR-0012).
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -47,35 +51,84 @@ impl VaultWatcher {
         watcher
             .watch(&root, RecursiveMode::Recursive)
             .map_err(VaultError::Watch)?;
+        let store = vault.encrypted_store().cloned();
         // The thread ends once the watcher (and with it the sender) is dropped.
         thread::Builder::new()
             .name("vault-watcher".into())
             .spawn({
                 let root = root.clone();
-                move || debounce(&root, &receiver, &on_change)
+                move || match store {
+                    None => debounce(
+                        &receiver,
+                        |changes, event| add_event(&root, changes, event),
+                        |changes| {
+                            if changes.rescan || !changes.paths.is_empty() {
+                                on_change(changes);
+                            }
+                        },
+                    ),
+                    // `rescan` marks a burst that touched `objects/`; the store then
+                    // works out which vault paths changed.
+                    Some(store) => debounce(
+                        &receiver,
+                        |changes, event| {
+                            if touches_objects(&root, &event) {
+                                changes.rescan = true;
+                            }
+                        },
+                        |changes| {
+                            if !changes.rescan {
+                                return;
+                            }
+                            match store.refresh_changes() {
+                                Ok(paths) if paths.is_empty() => {}
+                                Ok(paths) => on_change(VaultChanges { paths, rescan: false }),
+                                Err(_) => on_change(VaultChanges { paths: BTreeSet::new(), rescan: true }),
+                            }
+                        },
+                    ),
+                }
             })
             .map_err(|source| VaultError::Io { path: root, source })?;
         Ok(Self { _watcher: watcher })
     }
 }
 
-fn debounce(root: &Path, events: &Receiver<notify::Result<Event>>, on_change: &impl Fn(VaultChanges)) {
+/// Collects events into one [`VaultChanges`] per burst with `add`, then hands each
+/// burst to `finish`.
+fn debounce(
+    events: &Receiver<notify::Result<Event>>,
+    mut add: impl FnMut(&mut VaultChanges, notify::Result<Event>),
+    finish: impl Fn(VaultChanges),
+) {
     loop {
         let Ok(first) = events.recv() else { return };
         let mut changes = VaultChanges::default();
-        add_event(root, &mut changes, first);
+        add(&mut changes, first);
         let burst_start = Instant::now();
         while let Some(remaining) = MAX_DELAY.checked_sub(burst_start.elapsed()) {
             match events.recv_timeout(QUIET_PERIOD.min(remaining)) {
-                Ok(event) => add_event(root, &mut changes, event),
+                Ok(event) => add(&mut changes, event),
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-        if changes.rescan || !changes.paths.is_empty() {
-            on_change(changes);
-        }
+        finish(changes);
     }
+}
+
+/// Whether an event in an encrypted vault may have changed an object file. Errors
+/// and lost events count as changes; the refresh that follows checks everything.
+fn touches_objects(root: &Path, event: &notify::Result<Event>) -> bool {
+    let Ok(event) = event else { return true };
+    if event.need_rescan() {
+        return true;
+    }
+    is_relevant_kind(&event.kind)
+        && event.paths.iter().any(|path| {
+            path == root
+                || relevant_path(root, path).is_some_and(|relative| relative.starts_with(crate::vault::OBJECTS_DIR))
+        })
 }
 
 fn add_event(root: &Path, changes: &mut VaultChanges, event: notify::Result<Event>) {
@@ -171,5 +224,40 @@ mod tests {
             seen.iter().all(|p| !p.to_string_lossy().starts_with('.')),
             "hidden entries were reported: {seen:?}"
         );
+    }
+
+    #[test]
+    fn reports_vault_paths_in_encrypted_vaults() {
+        use crate::crypto::Argon2Settings;
+        use crate::vault::NotePath;
+
+        const PASSPHRASE: &str = "a long test passphrase";
+        let fast = Argon2Settings { memory_kib: 64, iterations: 1, parallelism: 1 };
+        let dir = TempDir::new();
+        let (vault, _) = Vault::create_encrypted(dir.path(), PASSPHRASE, fast).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let _watcher = VaultWatcher::start(&vault, move |changes| {
+            let _ = sender.send(changes);
+        })
+        .unwrap();
+
+        // Another device: a second unlock of the same folder.
+        let key = Vault::key_file(dir.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap();
+        let other = Vault::unlock(dir.path(), &key).unwrap();
+        other.write_note(&NotePath::new("Secret/plan.md").unwrap(), "x", None).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = BTreeSet::new();
+        while !seen.contains(Path::new("Secret/plan.md")) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for a change notification");
+            let changes = receiver
+                .recv_timeout(remaining)
+                .expect("timed out waiting for a change notification");
+            assert!(!changes.rescan);
+            seen.extend(changes.paths);
+        }
+        assert!(seen.iter().all(|path| !path.starts_with("objects")), "object files were reported: {seen:?}");
     }
 }

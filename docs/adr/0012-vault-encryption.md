@@ -103,6 +103,12 @@ Syncthing works on object files, so every case below can happen. None of them hi
 - **Cycles,** which concurrent moves can create (A into B on one device, B into A on another), are broken at a fixed point (the folder with the smallest ID moves to "Recovered") and reported.
 - **An object that does not decrypt or does not authenticate** is reported by its object ID and left untouched. The rest of the vault opens normally.
 
+How these are shown (step 2). Each device derives the same view from the same objects, and none of it is written back:
+- **Conflict copy of a note or attachment:** shown in its own header's folder, under the name a plaintext vault would give it: `<stem>.sync-conflict-<date>-<time>-<device>.<ext>`. Search and link resolution therefore skip it as they do in plaintext vaults. Renaming a copy turns it into an ordinary note, in a new object, and removes the copy's file. Conflict copies of folders and of the settings object are not shown; they are reported.
+- **Duplicates:** the original (not a conflict copy) with the smallest ID keeps the name. The others are shown as `<stem> (duplicate).<ext>`, `<stem> (duplicate 2).<ext>`, … skipping names already taken. A folder and a file with the same name count as duplicates too.
+- **"Recovered"** is shown at the top of the vault only while it holds something. If a real folder already has that name, it becomes "Recovered 2", and so on. Nothing can be created in it, and it cannot be renamed or trashed; items are moved out of it.
+- **Detecting changes:** an object file is re-read when its size, modification time or inode changed. The inode is needed because a rename keeps the size, and two writes can share a modification time. Atomic writes, this app's and Syncthing's, always create a new inode.
+
 ### Local data on trusted devices
 
 Everything the app stores about an encrypted vault outside the vault is encrypted with a key derived from the master key. It cannot be read while the vault is locked:

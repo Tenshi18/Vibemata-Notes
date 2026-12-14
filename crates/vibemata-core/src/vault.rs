@@ -1,4 +1,5 @@
-//! Access to a vault: a user-chosen folder of ordinary Markdown notes.
+//! Access to a vault: a user-chosen folder of ordinary Markdown notes, or an
+//! encrypted vault (ADR-0012), which callers use through the same API.
 //!
 //! Every read and write of vault content goes through [`Vault`] (ADR-0003):
 //! paths are confined to the vault, symlinks are not followed, writes are atomic,
@@ -11,10 +12,23 @@ use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+
+use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, MasterKey, RecoveryKey};
+
+mod encrypted;
+
+pub(crate) use encrypted::{EncryptedStore, OBJECTS as OBJECTS_DIR};
+pub use encrypted::VaultIssue;
+
+/// Vault settings, relative to the vault root.
+const VAULT_FILE: &str = ".vibemata/vault.toml";
+/// The wrapped master key of an encrypted vault (ADR-0012).
+const KEYS_FILE: &str = ".vibemata/keys.toml";
 
 #[derive(Debug)]
 pub enum VaultError {
@@ -33,6 +47,14 @@ pub enum VaultError {
     Conflict(PathBuf),
     /// The vault could not be watched for external changes.
     Watch(notify::Error),
+    /// The folder is an encrypted vault: open it with [`Vault::unlock`].
+    Locked(PathBuf),
+    /// The folder is a vault this version cannot open; the text says why.
+    Unsupported(PathBuf, String),
+    /// A new encrypted vault needs an empty folder.
+    NotEmpty(PathBuf),
+    /// An encrypted object or `keys.toml` could not be decrypted or written.
+    Crypto { path: PathBuf, source: CryptoError },
 }
 
 impl fmt::Display for VaultError {
@@ -46,6 +68,10 @@ impl fmt::Display for VaultError {
             Self::Symlink(p) => write!(f, "{} is a symbolic link, which vaults do not follow", p.display()),
             Self::Conflict(p) => write!(f, "{} changed on disk since it was read", p.display()),
             Self::Watch(e) => write!(f, "cannot watch the vault for changes: {e}"),
+            Self::Locked(p) => write!(f, "{} is an encrypted vault and must be unlocked", p.display()),
+            Self::Unsupported(p, reason) => write!(f, "{} cannot be opened: {reason}", p.display()),
+            Self::NotEmpty(p) => write!(f, "{} is not empty; a new encrypted vault needs an empty folder", p.display()),
+            Self::Crypto { path, source } => write!(f, "{}: {source}", path.display()),
         }
     }
 }
@@ -55,6 +81,7 @@ impl Error for VaultError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Watch(source) => Some(source),
+            Self::Crypto { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -286,24 +313,81 @@ pub enum DiskState {
     Missing,
 }
 
+/// An open vault. Clones share the same vault, including an encrypted vault's
+/// keys and object tree.
 #[derive(Debug, Clone)]
 pub struct Vault {
     root: PathBuf,
+    /// The storage backend of an encrypted vault; `None` for ordinary folders.
+    encrypted: Option<Arc<EncryptedStore>>,
 }
 
 impl Vault {
     /// Opens an existing folder as a vault. Opening never modifies the folder.
+    /// An encrypted vault gives [`VaultError::Locked`]; see [`Vault::unlock`].
     pub fn open(root: impl AsRef<Path>) -> Result<Self, VaultError> {
-        let root = root.as_ref();
-        let root = fs::canonicalize(root).map_err(|e| io_error(root, e))?;
-        if !root.is_dir() {
-            return Err(VaultError::NotADirectory(root));
+        let root = canonical_folder(root.as_ref())?;
+        if is_encrypted_vault(&root)? {
+            return Err(VaultError::Locked(root));
         }
-        Ok(Self { root })
+        Ok(Self { root, encrypted: None })
+    }
+
+    /// Whether the folder is an encrypted vault, which must be unlocked to be opened.
+    pub fn is_encrypted_folder(root: impl AsRef<Path>) -> Result<bool, VaultError> {
+        is_encrypted_vault(&canonical_folder(root.as_ref())?)
+    }
+
+    /// Reads an encrypted vault's `keys.toml`, to unlock it with the passphrase or
+    /// recovery key.
+    pub fn key_file(root: impl AsRef<Path>) -> Result<KeyFile, VaultError> {
+        let root = canonical_folder(root.as_ref())?;
+        let path = checked_join(&root, Path::new(KEYS_FILE))?;
+        let text = fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+        KeyFile::parse(&text).map_err(|source| VaultError::Crypto { path, source })
+    }
+
+    /// Opens an encrypted vault with its master key, from [`Vault::key_file`].
+    /// Reads the header of every object to build the folder tree. Objects that do
+    /// not decrypt are reported by [`Vault::issues`]; the rest of the vault opens.
+    pub fn unlock(root: impl AsRef<Path>, master_key: &MasterKey) -> Result<Self, VaultError> {
+        let root = canonical_folder(root.as_ref())?;
+        if !is_encrypted_vault(&root)? {
+            return Err(VaultError::Unsupported(root, "it is not an encrypted vault".into()));
+        }
+        let store = EncryptedStore::unlock(&root, master_key)?;
+        Ok(Self { root, encrypted: Some(Arc::new(store)) })
+    }
+
+    /// Makes `root`, an empty folder, a new encrypted vault. Hidden entries such as
+    /// Syncthing's `.stfolder` may already be there. Returns the vault, unlocked, and
+    /// the recovery key, which must be shown to the user: it is not stored anywhere.
+    pub fn create_encrypted(
+        root: impl AsRef<Path>,
+        passphrase: &str,
+        settings: Argon2Settings,
+    ) -> Result<(Self, RecoveryKey), VaultError> {
+        let root = canonical_folder(root.as_ref())?;
+        let (store, recovery_key) = EncryptedStore::create(&root, passphrase, settings)?;
+        Ok((Self { root, encrypted: Some(Arc::new(store)) }, recovery_key))
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted.is_some()
+    }
+
+    /// Problems found in an encrypted vault's last scan: duplicates, orphans, cycles
+    /// and objects that do not decrypt (ADR-0012). Always empty for ordinary folders.
+    pub fn issues(&self) -> Vec<VaultIssue> {
+        self.encrypted.as_ref().map(|store| store.issues()).unwrap_or_default()
+    }
+
+    pub(crate) fn encrypted_store(&self) -> Option<&Arc<EncryptedStore>> {
+        self.encrypted.as_ref()
     }
 
     /// Lists all visible `.md` files, sorted by path. Hidden entries (names starting
@@ -315,6 +399,9 @@ impl Vault {
     /// Lists all visible folders and `.md` files. Hidden entries (names starting
     /// with `.`), symbolic links and non-regular files are skipped.
     pub fn scan(&self) -> Result<VaultTree, VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.scan();
+        }
         let mut folders = Vec::new();
         let mut notes = Vec::new();
         self.walk(Path::new(""), |relative, entry| {
@@ -336,6 +423,9 @@ impl Vault {
     /// not exist (any more) has no files. Sorted by path.
     pub fn list_files(&self, under: &Path) -> Result<Vec<VaultFile>, VaultError> {
         let under = FolderPath::new(under)?;
+        if let Some(store) = &self.encrypted {
+            return Ok(store.list_files(&under));
+        }
         let path = self.checked(under.as_path())?;
         let mut files = Vec::new();
         match fs::symlink_metadata(&path) {
@@ -398,6 +488,9 @@ impl Vault {
     }
 
     pub fn read_note(&self, note: &NotePath) -> Result<Note, VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.read_note(note);
+        }
         let path = self.checked_path(note)?;
         let bytes = fs::read(&path).map_err(|e| io_error(&path, e))?;
         let version = NoteVersion::of(&bytes);
@@ -414,6 +507,9 @@ impl Vault {
         text: &str,
         expected: Option<NoteVersion>,
     ) -> Result<NoteVersion, VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.write_note(note, text, expected);
+        }
         let path = self.checked_path(note)?;
         let current = match fs::read(&path) {
             Ok(bytes) => Some(NoteVersion::of(&bytes)),
@@ -471,6 +567,9 @@ impl Vault {
         if from == to {
             return Ok(());
         }
+        if let Some(store) = &self.encrypted {
+            return store.rename_note(from, to);
+        }
         let source = self.checked(&from.0)?;
         let target = self.checked(&to.0)?;
         let source_meta = fs::symlink_metadata(&source).map_err(|e| io_error(&source, e))?;
@@ -515,6 +614,9 @@ impl Vault {
         note: &NotePath,
         trash: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.trash_note(note, trash);
+        }
         let path = self.checked(&note.0)?;
         let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
         if !meta.is_file() {
@@ -526,6 +628,9 @@ impl Vault {
     /// Creates an empty folder. Its parent must exist. If something already
     /// exists at that path, [`VaultError::Conflict`] is returned.
     pub fn create_folder(&self, folder: &FolderPath) -> Result<(), VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.create_folder(folder);
+        }
         let path = self.checked_folder(folder)?;
         match fs::create_dir(&path) {
             Ok(()) => Ok(()),
@@ -540,6 +645,9 @@ impl Vault {
     pub fn rename_folder(&self, from: &FolderPath, to: &FolderPath) -> Result<(), VaultError> {
         if from == to {
             return Ok(());
+        }
+        if let Some(store) = &self.encrypted {
+            return store.rename_folder(from, to);
         }
         let source = self.checked_folder(from)?;
         let target = self.checked_folder(to)?;
@@ -568,12 +676,16 @@ impl Vault {
     }
 
     /// Moves a folder with everything in it to the trash with `trash`, like
-    /// [`Vault::trash_note`]. The vault root cannot be trashed.
+    /// [`Vault::trash_note`]. The vault root cannot be trashed. `trash` is called once
+    /// for an ordinary folder, and once for each object in an encrypted vault.
     pub fn trash_folder(
         &self,
         folder: &FolderPath,
-        trash: impl FnOnce(&Path) -> io::Result<()>,
+        mut trash: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<(), VaultError> {
+        if let Some(store) = &self.encrypted {
+            return store.trash_folder(folder, trash);
+        }
         let path = self.checked_folder(folder)?;
         let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
         if !meta.is_dir() {
@@ -598,17 +710,56 @@ impl Vault {
     /// Resolves a validated vault-relative path, refusing to pass through
     /// symbolic links (ADR-0003).
     fn checked(&self, relative: &Path) -> Result<PathBuf, VaultError> {
-        let mut path = self.root.clone();
-        for component in relative.components() {
-            path.push(component);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() => return Err(VaultError::Symlink(path)),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => return Err(io_error(&path, e)),
-            }
+        checked_join(&self.root, relative)
+    }
+}
+
+/// `root` joined with `relative`, refusing to pass through symbolic links (ADR-0003).
+fn checked_join(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(VaultError::Symlink(path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io_error(&path, e)),
         }
-        Ok(self.root.join(relative))
+    }
+    Ok(root.join(relative))
+}
+
+fn canonical_folder(root: &Path) -> Result<PathBuf, VaultError> {
+    let root = fs::canonicalize(root).map_err(|e| io_error(root, e))?;
+    if !root.is_dir() {
+        return Err(VaultError::NotADirectory(root));
+    }
+    Ok(root)
+}
+
+/// Whether `.vibemata/vault.toml` marks the folder as an encrypted vault. A folder
+/// with a `keys.toml` but no readable `encryption` setting is refused rather than
+/// opened as an ordinary folder, where new notes would be written in plaintext.
+fn is_encrypted_vault(root: &Path) -> Result<bool, VaultError> {
+    #[derive(Deserialize)]
+    struct Settings {
+        encryption: Option<String>,
+    }
+    let path = checked_join(root, Path::new(VAULT_FILE))?;
+    let encryption = match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<Settings>(&text).ok().and_then(|settings| settings.encryption),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(&path, e)),
+    };
+    let keys = checked_join(root, Path::new(KEYS_FILE))?;
+    match encryption.as_deref() {
+        Some(ENCRYPTION_FORMAT) => Ok(true),
+        Some(other) => Err(VaultError::Unsupported(root.to_path_buf(), format!("it uses the unknown encryption “{other}”"))),
+        None if fs::symlink_metadata(&keys).is_ok() => Err(VaultError::Unsupported(
+            root.to_path_buf(),
+            "it has a keys.toml, but its vault.toml does not say how it is encrypted".into(),
+        )),
+        None => Ok(false),
     }
 }
 

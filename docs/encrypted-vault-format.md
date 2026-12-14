@@ -163,7 +163,13 @@ The object file is therefore exactly `4192 + padme(L) + 16 × max(1, ⌈padme(L)
 - The tree is rebuilt by reading every object's header: each object sits in the folder named by its parent ID.
 - The settings object (kind 4, empty name, parent = top folder) holds the TOML of the vault's settings (`link_style`, `attachment_folder`, as in vault format §6). A vault has at most one. If there are several, the one with the smallest object ID is used.
 
-How a reader treats duplicates, orphans and cycles is described in ADR-0012, "Conflicts and damaged trees". The format does not prevent them, because devices sync independently.
+The format does not prevent duplicates, orphans or cycles, because devices sync independently. A reader should show them without changing anything on disk, deterministically, so that every device shows the same tree:
+- **Effective parent:** an object's parent folder if that folder's object exists (and is not a conflict copy), the top folder for the zero ID, and otherwise the virtual folder `Recovered`.
+- **Cycles:** following effective parents from a folder may lead back to it. Then the folder with the smallest ID in the cycle is placed in `Recovered`.
+- **Names in one folder:** entries are sorted by (name, conflict copy last, ID). The first entry with each name keeps it. Each other entry gets the first free name of `<stem> (duplicate)<ext>`, `<stem> (duplicate 2)<ext>`, …, where `<ext>` is the name's last `.` and what follows it.
+- **Conflict copies** of notes and attachments are shown with Syncthing's marker inserted before the extension of their decrypted name. Conflict copies of folders and of the settings object are not shown.
+- **`Recovered`** is placed in the top folder, named `Recovered`, or `Recovered 2`, … if that name is taken there.
+- Entries whose name starts with `.` are not shown, nor is anything inside them.
 
 ## 6. Test vectors
 

@@ -1,0 +1,1130 @@
+//! The storage backend of encrypted vaults (ADR-0012).
+//!
+//! Every note, attachment and folder is an object in `objects/`, with a random file
+//! name; its name and parent folder are encrypted inside it. The backend reads every
+//! object's header, rebuilds the folder tree in memory, and serves the same paths
+//! ([`NotePath`], [`FolderPath`]) as an ordinary vault, so callers never see objects.
+//!
+//! Devices sync objects independently, so the tree can be inconsistent. Nothing is
+//! hidden or lost because of it, and nothing is changed on disk to repair it:
+//! - **Conflict copies** that Syncthing makes of an object are shown next to the
+//!   note under the name a plaintext vault would give them
+//!   (`<stem>.sync-conflict-<date>-<time>-<device>.md`).
+//! - **Duplicates**: when two entries in a folder have the same name, the original
+//!   with the smallest ID keeps it; the others are shown as `<stem> (duplicate).md`,
+//!   `<stem> (duplicate 2).md`, ….
+//! - **Orphans**, whose folder no longer exists, are shown in a virtual folder
+//!   `Recovered` at the top of the vault until they are moved out.
+//! - **Cycles** between folders are broken at the folder with the smallest ID, which
+//!   is shown in `Recovered`.
+//! - **Objects that do not decrypt** are left untouched and reported.
+//!
+//! These are listed by [`VaultIssue`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::crypto::{
+    Argon2Settings, CryptoError, ENCRYPTION_FORMAT, HEADER_LEN, KeyFile, MasterKey, Metadata, ObjectFileName,
+    ObjectHeader, ObjectId, ObjectKind, RecoveryKey, VaultKeys, seal_object,
+};
+
+use super::{
+    FileStamp, FolderPath, KEYS_FILE, Note, NotePath, NoteVersion, VAULT_FILE, VaultError, VaultFile, VaultTree,
+    atomic_write, has_note_extension, io_error, is_hidden,
+};
+
+pub(crate) const OBJECTS: &str = "objects";
+/// The name of the virtual folder for orphans; a number is added if it is taken.
+const RECOVERED: &str = "Recovered";
+
+/// A problem found while building an encrypted vault's tree (ADR-0012,
+/// "Conflicts and damaged trees"). Paths are vault-relative, as shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultIssue {
+    /// Another entry in the same folder has the name `name`; this one is shown at `path`.
+    Duplicate { path: PathBuf, name: String },
+    /// The folder this entry was in no longer exists; it is shown in `Recovered`.
+    Orphan { path: PathBuf },
+    /// This folder and others were inside each other, after moves on two devices;
+    /// it is shown in `Recovered`.
+    Cycle { path: PathBuf },
+    /// An object that does not decrypt or is not valid; it is left untouched.
+    Damaged { object: PathBuf, reason: String },
+    /// An object that is not shown, such as a conflict copy of a folder.
+    Ignored { object: PathBuf, reason: String },
+}
+
+/// How an object file is recognized as unchanged without reading it. A rename keeps
+/// an object's size, and two writes can share a modification time, so the inode is
+/// compared too: atomic writes (this app's and Syncthing's) always make a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObjectStamp {
+    file: FileStamp,
+    inode: u64,
+}
+
+impl ObjectStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { file: FileStamp::of(meta), inode: meta.ino() }
+    }
+}
+
+/// One object file whose header decrypted.
+#[derive(Debug, Clone)]
+struct Entry {
+    /// Vault-relative path of the object file.
+    file: PathBuf,
+    id: ObjectId,
+    /// Syncthing's `.sync-conflict-…` marker, for a conflict copy.
+    conflict: Option<String>,
+    metadata: Metadata,
+    stamp: ObjectStamp,
+}
+
+/// One object file whose header did not decrypt.
+#[derive(Debug, Clone)]
+struct Damaged {
+    file: PathBuf,
+    stamp: ObjectStamp,
+    reason: String,
+}
+
+/// What a shown path refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Node {
+    Folder(ObjectId),
+    /// The key of the object in [`State::entries`]: its file name.
+    File(String),
+    /// The virtual folder of orphans.
+    Recovered,
+}
+
+/// Where an entry is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Parent {
+    Root,
+    Folder(ObjectId),
+    Recovered,
+}
+
+/// The tree as shown: every visible path and what it refers to.
+#[derive(Debug, Default)]
+struct View {
+    by_path: BTreeMap<PathBuf, Node>,
+    issues: Vec<VaultIssue>,
+}
+
+impl View {
+    fn file(&self, path: &Path) -> Option<&str> {
+        match self.by_path.get(path) {
+            Some(Node::File(name)) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// Keyed by object file name; conflict copies have their own.
+    entries: BTreeMap<String, Entry>,
+    damaged: BTreeMap<String, Damaged>,
+    view: View,
+}
+
+/// A note's object, read and with its header decrypted.
+struct Located {
+    key: String,
+    entry: Entry,
+    /// Absolute path of the object file.
+    file: PathBuf,
+    bytes: Vec<u8>,
+    header: ObjectHeader,
+}
+
+impl Located {
+    fn content(&self) -> Result<Vec<u8>, VaultError> {
+        self.header.open_content(&self.bytes).map_err(|source| crypto_error(&self.file, source))
+    }
+}
+
+pub(crate) struct EncryptedStore {
+    root: PathBuf,
+    keys: VaultKeys,
+    state: Mutex<State>,
+}
+
+impl fmt::Debug for EncryptedStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedStore").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+fn crypto_error(path: &Path, source: CryptoError) -> VaultError {
+    VaultError::Crypto { path: path.to_path_buf(), source }
+}
+
+fn recovered_error() -> VaultError {
+    VaultError::InvalidName(format!("“{RECOVERED}” is not a real folder. Move items out of it instead."))
+}
+
+fn stamp_of(path: &Path) -> Result<ObjectStamp, VaultError> {
+    fs::symlink_metadata(path).map(|meta| ObjectStamp::of(&meta)).map_err(|e| io_error(path, e))
+}
+
+/// The last component of a validated path, which encrypted names store as UTF-8.
+fn last_name(path: &Path) -> Result<&str, VaultError> {
+    path.file_name().and_then(OsStr::to_str).ok_or_else(|| VaultError::InvalidPath(path.to_path_buf()))
+}
+
+/// `name` with `insert` before its extension: `a.md` → `a<insert>.md`.
+fn insert_before_extension(name: &str, insert: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}{insert}{}", &name[..dot], &name[dot..]),
+        _ => format!("{name}{insert}"),
+    }
+}
+
+fn duplicate_name(name: &str, n: u32) -> String {
+    let label = if n == 1 { " (duplicate)".to_string() } else { format!(" (duplicate {n})") };
+    insert_before_extension(name, &label)
+}
+
+/// Reads and decrypts the first [`HEADER_LEN`] bytes of an object file.
+fn read_header(path: &Path, id: ObjectId, keys: &VaultKeys) -> Result<Metadata, String> {
+    let mut head = vec![0u8; HEADER_LEN];
+    File::open(path).and_then(|mut file| file.read_exact(&mut head)).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => "the file is shorter than an object header".to_string(),
+        _ => e.to_string(),
+    })?;
+    ObjectHeader::open(keys, id, &head).map(|header| header.metadata().clone()).map_err(|e| e.to_string())
+}
+
+impl State {
+    /// Brings the entries up to date with `objects/`, reading the header of every
+    /// object file whose size or modification time changed, then rebuilds the view.
+    fn refresh(&mut self, root: &Path, keys: &VaultKeys) -> Result<(), VaultError> {
+        let objects = root.join(OBJECTS);
+        let subfolders = match fs::symlink_metadata(&objects) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(VaultError::Symlink(objects)),
+            Ok(meta) if meta.is_dir() => fs::read_dir(&objects).map_err(|e| io_error(&objects, e))?,
+            Ok(_) => return Err(VaultError::InvalidPath(objects)),
+            // Syncthing has not created it yet: no objects.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.entries.clear();
+                self.damaged.clear();
+                self.rebuild();
+                return Ok(());
+            }
+            Err(e) => return Err(io_error(&objects, e)),
+        };
+        let mut seen = HashSet::new();
+        for subfolder in subfolders {
+            let subfolder = subfolder.map_err(|e| io_error(&objects, e))?;
+            let Some(prefix) = subfolder.file_name().to_str().map(str::to_owned) else { continue };
+            // `file_type` does not follow symbolic links.
+            if prefix.len() != 2 || is_hidden(OsStr::new(&prefix)) || !subfolder.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let dir = subfolder.path();
+            let files = match fs::read_dir(&dir) {
+                Ok(files) => files,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_error(&dir, e)),
+            };
+            for file in files {
+                let file = file.map_err(|e| io_error(&dir, e))?;
+                // Temporary files of interrupted writes and anything else are skipped.
+                let Some(name) = file.file_name().to_str().map(str::to_owned) else { continue };
+                let Some(parsed) = ObjectFileName::parse(&name) else { continue };
+                let meta = match file.metadata() {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_error(&file.path(), e)),
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let relative = Path::new(OBJECTS).join(&prefix).join(&name);
+                self.load(root, keys, &name, relative, parsed, ObjectStamp::of(&meta), &prefix);
+                seen.insert(name);
+            }
+        }
+        self.entries.retain(|name, _| seen.contains(name));
+        self.damaged.retain(|name, _| seen.contains(name));
+        self.rebuild();
+        Ok(())
+    }
+
+    /// Reads one object file's header unless its stamp is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        &mut self,
+        root: &Path,
+        keys: &VaultKeys,
+        name: &str,
+        relative: PathBuf,
+        parsed: ObjectFileName,
+        stamp: ObjectStamp,
+        prefix: &str,
+    ) {
+        if self.entries.get(name).is_some_and(|entry| entry.stamp == stamp)
+            || self.damaged.get(name).is_some_and(|damaged| damaged.stamp == stamp)
+        {
+            return;
+        }
+        let id = parsed.id();
+        let result = if !id.to_string().starts_with(prefix) {
+            Err("the object is in the wrong folder".to_string())
+        } else {
+            read_header(&root.join(&relative), id, keys)
+        };
+        match result {
+            Ok(metadata) => {
+                let conflict = match parsed {
+                    // The marker sits between the 26-character ID and `.vmo`.
+                    ObjectFileName::ConflictCopy(_) => Some(name[26..name.len() - 4].to_string()),
+                    ObjectFileName::Object(_) => None,
+                };
+                self.damaged.remove(name);
+                self.entries.insert(name.to_string(), Entry { file: relative, id, conflict, metadata, stamp });
+            }
+            Err(reason) => {
+                self.entries.remove(name);
+                self.damaged.insert(name.to_string(), Damaged { file: relative, stamp, reason });
+            }
+        }
+    }
+
+    /// Records an object this process wrote. The view is rebuilt only if the object
+    /// is new or its name or folder changed.
+    fn record(&mut self, key: String, entry: Entry) {
+        let moved = self.entries.get(&key).is_none_or(|old| old.metadata != entry.metadata);
+        self.damaged.remove(&key);
+        self.entries.insert(key, entry);
+        if moved {
+            self.rebuild();
+        }
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        self.view = build_view(&self.entries, &self.damaged);
+    }
+
+    /// Every shown path with what it refers to and, for files, its stamp.
+    fn snapshot(&self) -> BTreeMap<PathBuf, (Node, Option<ObjectStamp>)> {
+        self.view
+            .by_path
+            .iter()
+            .map(|(path, node)| {
+                let stamp = match node {
+                    Node::File(key) => self.entries.get(key).map(|entry| entry.stamp),
+                    _ => None,
+                };
+                (path.clone(), (node.clone(), stamp))
+            })
+            .collect()
+    }
+}
+
+/// One entry to be shown in a folder, before its name is final.
+struct Child {
+    name: String,
+    node: Node,
+    is_copy: bool,
+    id: ObjectId,
+    key: String,
+    orphan: bool,
+    cycle: bool,
+}
+
+/// Builds the shown tree from the decrypted headers. Deterministic: every device
+/// with the same objects shows the same paths.
+fn build_view(entries: &BTreeMap<String, Entry>, damaged: &BTreeMap<String, Damaged>) -> View {
+    let mut issues: Vec<VaultIssue> = damaged
+        .values()
+        .map(|d| VaultIssue::Damaged { object: d.file.clone(), reason: d.reason.clone() })
+        .collect();
+
+    let folders: HashMap<ObjectId, &Entry> = entries
+        .values()
+        .filter(|e| e.conflict.is_none() && e.metadata.kind == ObjectKind::Folder)
+        .map(|e| (e.id, e))
+        .collect();
+    let resolve = |parent: ObjectId| {
+        if parent.is_root() {
+            Parent::Root
+        } else if folders.contains_key(&parent) {
+            Parent::Folder(parent)
+        } else {
+            Parent::Recovered
+        }
+    };
+
+    // Each folder's parent, with cycles broken at their smallest ID.
+    let mut folder_parent: BTreeMap<ObjectId, Parent> =
+        folders.values().map(|e| (e.id, resolve(e.metadata.parent))).collect();
+    let mut cycle_breaks = BTreeSet::new();
+    let mut done = HashSet::new();
+    let ids: Vec<ObjectId> = folder_parent.keys().copied().collect();
+    for start in ids {
+        let mut chain = Vec::new();
+        let mut current = start;
+        loop {
+            if done.contains(&current) {
+                break;
+            }
+            if let Some(at) = chain.iter().position(|&id| id == current) {
+                let smallest = *chain[at..].iter().min().expect("a cycle has members");
+                folder_parent.insert(smallest, Parent::Recovered);
+                cycle_breaks.insert(smallest);
+                break;
+            }
+            chain.push(current);
+            match folder_parent[&current] {
+                Parent::Folder(parent) => current = parent,
+                Parent::Root | Parent::Recovered => break,
+            }
+        }
+        done.extend(chain);
+    }
+
+    let mut children: BTreeMap<Parent, Vec<Child>> = BTreeMap::new();
+    for (key, e) in entries {
+        let (parent, name, node) = match (e.metadata.kind, &e.conflict) {
+            (ObjectKind::Folder, None) => (folder_parent[&e.id], e.metadata.name.clone(), Node::Folder(e.id)),
+            (ObjectKind::Folder | ObjectKind::Settings, Some(_)) => {
+                let reason = "a Syncthing conflict copy of a folder or of the vault settings".to_string();
+                issues.push(VaultIssue::Ignored { object: e.file.clone(), reason });
+                continue;
+            }
+            (ObjectKind::Settings, None) => continue,
+            (ObjectKind::Note | ObjectKind::Attachment, conflict) => {
+                let name = match conflict {
+                    Some(marker) => insert_before_extension(&e.metadata.name, marker),
+                    None => e.metadata.name.clone(),
+                };
+                (resolve(e.metadata.parent), name, Node::File(key.clone()))
+            }
+        };
+        let cycle = matches!(node, Node::Folder(id) if cycle_breaks.contains(&id));
+        children.entry(parent).or_default().push(Child {
+            name,
+            node,
+            is_copy: e.conflict.is_some(),
+            id: e.id,
+            key: key.clone(),
+            orphan: parent == Parent::Recovered && !cycle,
+            cycle,
+        });
+    }
+
+    let mut by_path = BTreeMap::new();
+    let mut queue = VecDeque::from([(Parent::Root, PathBuf::new())]);
+    let recovered_name = children.get(&Parent::Recovered).filter(|list| !list.is_empty()).map(|_| {
+        let taken: HashSet<&str> =
+            children.get(&Parent::Root).into_iter().flatten().map(|child| child.name.as_str()).collect();
+        (1..)
+            .map(|n| if n == 1 { RECOVERED.to_string() } else { format!("{RECOVERED} {n}") })
+            .find(|name| !taken.contains(name.as_str()))
+            .expect("a free name")
+    });
+    if let Some(name) = &recovered_name {
+        by_path.insert(PathBuf::from(name), Node::Recovered);
+        queue.push_back((Parent::Recovered, PathBuf::from(name)));
+    }
+
+    while let Some((parent, path)) = queue.pop_front() {
+        let Some(mut list) = children.remove(&parent) else { continue };
+        list.sort_by(|a, b| {
+            (a.name.as_str(), a.is_copy, a.id, a.key.as_str()).cmp(&(b.name.as_str(), b.is_copy, b.id, b.key.as_str()))
+        });
+        let mut used: HashSet<String> = HashSet::new();
+        if parent == Parent::Root
+            && let Some(name) = &recovered_name
+        {
+            used.insert(name.clone());
+        }
+        // The first entry with each name keeps it; the others get a free name after.
+        let mut names: Vec<Option<String>> =
+            list.iter().map(|child| used.insert(child.name.clone()).then(|| child.name.clone())).collect();
+        for (child, slot) in list.iter().zip(names.iter_mut()) {
+            if slot.is_none() {
+                let name = (1..).map(|n| duplicate_name(&child.name, n)).find(|n| !used.contains(n)).expect("a free name");
+                used.insert(name.clone());
+                *slot = Some(name);
+            }
+        }
+        for (child, name) in list.into_iter().zip(names) {
+            let name = name.expect("every child has a name");
+            // Hidden entries are not shown, as in ordinary vaults.
+            if is_hidden(OsStr::new(&child.name)) {
+                continue;
+            }
+            let child_path = path.join(&name);
+            if name != child.name {
+                issues.push(VaultIssue::Duplicate { path: child_path.clone(), name: child.name.clone() });
+            }
+            if child.orphan {
+                issues.push(VaultIssue::Orphan { path: child_path.clone() });
+            }
+            if child.cycle {
+                issues.push(VaultIssue::Cycle { path: child_path.clone() });
+            }
+            if let Node::Folder(id) = child.node {
+                queue.push_back((Parent::Folder(id), child_path.clone()));
+            }
+            by_path.insert(child_path, child.node);
+        }
+    }
+    View { by_path, issues }
+}
+
+impl EncryptedStore {
+    pub(crate) fn unlock(root: &Path, master_key: &MasterKey) -> Result<Self, VaultError> {
+        let store = Self { root: root.to_path_buf(), keys: master_key.vault_keys(), state: Mutex::default() };
+        store.lock().refresh(&store.root, &store.keys)?;
+        Ok(store)
+    }
+
+    pub(crate) fn create(
+        root: &Path,
+        passphrase: &str,
+        settings: Argon2Settings,
+    ) -> Result<(Self, RecoveryKey), VaultError> {
+        for entry in fs::read_dir(root).map_err(|e| io_error(root, e))? {
+            let entry = entry.map_err(|e| io_error(root, e))?;
+            let name = entry.file_name();
+            if !is_hidden(&name) || name == ".vibemata" {
+                return Err(VaultError::NotEmpty(root.to_path_buf()));
+            }
+        }
+        let keys_path = root.join(KEYS_FILE);
+        let new = KeyFile::create(passphrase, settings).map_err(|source| crypto_error(&keys_path, source))?;
+        for dir in [root.join(".vibemata"), root.join(OBJECTS)] {
+            fs::create_dir(&dir).map_err(|e| io_error(&dir, e))?;
+        }
+        atomic_write(&keys_path, new.key_file.to_toml().as_bytes(), None)?;
+        // Written last: only a complete vault is marked as encrypted.
+        let settings_text = format!("format_version = 1\nencryption = \"{ENCRYPTION_FORMAT}\"\n");
+        atomic_write(&root.join(VAULT_FILE), settings_text.as_bytes(), None)?;
+        Ok((Self::unlock(root, &new.master_key)?, new.recovery_key))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn not_found(&self, path: &Path) -> VaultError {
+        io_error(&self.root.join(path), io::ErrorKind::NotFound.into())
+    }
+
+    pub(crate) fn issues(&self) -> Vec<VaultIssue> {
+        self.lock().view.issues.clone()
+    }
+
+    /// Re-reads changed objects and returns the shown paths that were added,
+    /// removed or changed, for the watcher (ADR-0006).
+    pub(crate) fn refresh_changes(&self) -> Result<BTreeSet<PathBuf>, VaultError> {
+        let mut state = self.lock();
+        let before = state.snapshot();
+        state.refresh(&self.root, &self.keys)?;
+        let after = state.snapshot();
+        let mut changed: BTreeSet<PathBuf> =
+            before.iter().filter(|(path, value)| after.get(*path) != Some(*value)).map(|(path, _)| path.clone()).collect();
+        changed.extend(after.keys().filter(|path| !before.contains_key(*path)).cloned());
+        Ok(changed)
+    }
+
+    pub(crate) fn scan(&self) -> Result<VaultTree, VaultError> {
+        let mut state = self.lock();
+        state.refresh(&self.root, &self.keys)?;
+        let mut tree = VaultTree::default();
+        for (path, node) in &state.view.by_path {
+            match node {
+                Node::Folder(_) | Node::Recovered => tree.folders.push(FolderPath(path.clone())),
+                Node::File(_) if has_note_extension(path) => tree.notes.push(NotePath(path.clone())),
+                Node::File(_) => {}
+            }
+        }
+        Ok(tree)
+    }
+
+    /// The files at or below `under`, from the tree as last refreshed (by
+    /// [`EncryptedStore::scan`] or the watcher). Stamps are those of the object files.
+    pub(crate) fn list_files(&self, under: &FolderPath) -> Vec<VaultFile> {
+        let state = self.lock();
+        state
+            .view
+            .by_path
+            .iter()
+            .filter(|(path, _)| path.starts_with(under.as_path()))
+            .filter_map(|(path, node)| match node {
+                Node::File(key) => state.entries.get(key).map(|e| VaultFile { path: path.clone(), stamp: e.stamp.file }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads the object shown at `path` and decrypts its header. If the object
+    /// changed since the tree was built (renamed or moved on another device), the
+    /// tree is updated first; `None` if no file is shown at `path` any more.
+    fn locate(&self, state: &mut State, path: &Path) -> Result<Option<Located>, VaultError> {
+        for _ in 0..2 {
+            let Some(key) = state.view.file(path).map(str::to_owned) else { return Ok(None) };
+            let entry = state.entries[&key].clone();
+            let file = self.root.join(&entry.file);
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    state.forget(&key);
+                    continue;
+                }
+                Err(e) => return Err(io_error(&file, e)),
+            };
+            let header = ObjectHeader::open(&self.keys, entry.id, &bytes).map_err(|e| crypto_error(&file, e))?;
+            if header.metadata() == &entry.metadata {
+                return Ok(Some(Located { key, entry, file, bytes, header }));
+            }
+            let stamp = stamp_of(&file)?;
+            state.record(key, Entry { metadata: header.metadata().clone(), stamp, ..entry });
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn read_note(&self, note: &NotePath) -> Result<Note, VaultError> {
+        let mut state = self.lock();
+        let located = self.locate(&mut state, note.as_path())?.ok_or_else(|| self.not_found(note.as_path()))?;
+        let content = located.content()?;
+        let version = NoteVersion::of(&content);
+        let text = String::from_utf8(content).map_err(|_| VaultError::NotUtf8(self.root.join(note.as_path())))?;
+        Ok(Note { text, version })
+    }
+
+    pub(crate) fn write_note(
+        &self,
+        note: &NotePath,
+        text: &str,
+        expected: Option<NoteVersion>,
+    ) -> Result<NoteVersion, VaultError> {
+        let mut state = self.lock();
+        let located = self.locate(&mut state, note.as_path())?;
+        let current = match &located {
+            Some(located) => Some(NoteVersion::of(&located.content()?)),
+            None => None,
+        };
+        if current != expected {
+            return Err(VaultError::Conflict(self.root.join(note.as_path())));
+        }
+        match located {
+            Some(located) => {
+                let object = seal_object(&self.keys, located.entry.id, &located.entry.metadata, text.as_bytes())
+                    .map_err(|e| crypto_error(&located.file, e))?;
+                atomic_write(&located.file, &object, None)?;
+                let stamp = stamp_of(&located.file)?;
+                state.record(located.key, Entry { stamp, ..located.entry });
+            }
+            None => {
+                // A folder may be shown at this path.
+                if state.view.by_path.contains_key(note.as_path()) {
+                    return Err(VaultError::Conflict(self.root.join(note.as_path())));
+                }
+                let parent = self.ensure_folder(&mut state, &note.folder())?;
+                self.create_object(&mut state, ObjectKind::Note, parent, last_name(note.as_path())?, text.as_bytes())?;
+            }
+        }
+        Ok(NoteVersion::of(text.as_bytes()))
+    }
+
+    /// Writes a new object with a new random ID.
+    fn create_object(
+        &self,
+        state: &mut State,
+        kind: ObjectKind,
+        parent: ObjectId,
+        name: &str,
+        content: &[u8],
+    ) -> Result<ObjectId, VaultError> {
+        let id = ObjectId::random().map_err(|e| crypto_error(&self.root, e))?;
+        let relative = id.relative_path();
+        let file = self.root.join(&relative);
+        let metadata = Metadata { kind, parent, name: name.to_string() };
+        let object = seal_object(&self.keys, id, &metadata, content).map_err(|e| crypto_error(&file, e))?;
+        let dir = file.parent().expect("object paths have a folder");
+        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        atomic_write(&file, &object, None)?;
+        let stamp = stamp_of(&file)?;
+        state.record(id.file_name(), Entry { file: relative, id, conflict: None, metadata, stamp });
+        Ok(id)
+    }
+
+    /// The ID of the folder shown at `folder`, creating it and its parents as needed.
+    fn ensure_folder(&self, state: &mut State, folder: &FolderPath) -> Result<ObjectId, VaultError> {
+        if folder.is_root() {
+            return Ok(ObjectId::ROOT);
+        }
+        match state.view.by_path.get(folder.as_path()) {
+            Some(Node::Folder(id)) => Ok(*id),
+            Some(Node::Recovered) => Err(recovered_error()),
+            Some(Node::File(_)) => Err(VaultError::Conflict(self.root.join(folder.as_path()))),
+            None => {
+                let parent = self.ensure_folder(state, &folder.parent().unwrap_or_default())?;
+                self.create_object(state, ObjectKind::Folder, parent, last_name(folder.as_path())?, b"")
+            }
+        }
+    }
+
+    /// The ID of the folder shown at `folder`, which must exist.
+    fn existing_folder(&self, state: &State, folder: &FolderPath) -> Result<ObjectId, VaultError> {
+        if folder.is_root() {
+            return Ok(ObjectId::ROOT);
+        }
+        match state.view.by_path.get(folder.as_path()) {
+            Some(Node::Folder(id)) => Ok(*id),
+            Some(Node::Recovered) => Err(recovered_error()),
+            Some(Node::File(_)) => Err(VaultError::InvalidPath(self.root.join(folder.as_path()))),
+            None => Err(self.not_found(folder.as_path())),
+        }
+    }
+
+    pub(crate) fn rename_note(&self, from: &NotePath, to: &NotePath) -> Result<(), VaultError> {
+        let mut state = self.lock();
+        let located = self.locate(&mut state, from.as_path())?.ok_or_else(|| self.not_found(from.as_path()))?;
+        if state.view.by_path.contains_key(to.as_path()) {
+            return Err(VaultError::Conflict(self.root.join(to.as_path())));
+        }
+        let parent = self.ensure_folder(&mut state, &to.folder())?;
+        let name = last_name(to.as_path())?;
+        if located.entry.conflict.is_some() {
+            // A conflict copy's file name carries Syncthing's marker, which would stay
+            // in its shown name. Renaming it makes it an ordinary note, in a new object.
+            let content = located.content()?;
+            self.create_object(&mut state, located.entry.metadata.kind, parent, name, &content)?;
+            fs::remove_file(&located.file).map_err(|e| io_error(&located.file, e))?;
+            state.forget(&located.key);
+            return Ok(());
+        }
+        // Only the header changes; the content's bytes stay as they are.
+        let mut object = located.header.reseal(&self.keys, parent, name).map_err(|e| crypto_error(&located.file, e))?;
+        object.extend_from_slice(&located.bytes[HEADER_LEN..]);
+        atomic_write(&located.file, &object, None)?;
+        let metadata = Metadata { kind: located.entry.metadata.kind, parent, name: name.to_string() };
+        let stamp = stamp_of(&located.file)?;
+        state.record(located.key, Entry { metadata, stamp, ..located.entry });
+        Ok(())
+    }
+
+    pub(crate) fn trash_note(
+        &self,
+        note: &NotePath,
+        trash: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), VaultError> {
+        let mut state = self.lock();
+        let key = state.view.file(note.as_path()).ok_or_else(|| self.not_found(note.as_path()))?.to_owned();
+        let file = self.root.join(&state.entries[&key].file);
+        trash(&file).map_err(|e| io_error(&file, e))?;
+        state.forget(&key);
+        Ok(())
+    }
+
+    pub(crate) fn create_folder(&self, folder: &FolderPath) -> Result<(), VaultError> {
+        if folder.is_root() {
+            return Err(VaultError::InvalidPath(self.root.clone()));
+        }
+        let mut state = self.lock();
+        if state.view.by_path.contains_key(folder.as_path()) {
+            return Err(VaultError::Conflict(self.root.join(folder.as_path())));
+        }
+        let parent = self.existing_folder(&state, &folder.parent().unwrap_or_default())?;
+        self.create_object(&mut state, ObjectKind::Folder, parent, last_name(folder.as_path())?, b"")?;
+        Ok(())
+    }
+
+    /// The folder object shown at `folder`, which must be a real folder.
+    fn folder_id(&self, state: &State, folder: &FolderPath) -> Result<ObjectId, VaultError> {
+        if folder.is_root() {
+            return Err(VaultError::InvalidPath(self.root.clone()));
+        }
+        self.existing_folder(state, folder)
+    }
+
+    pub(crate) fn rename_folder(&self, from: &FolderPath, to: &FolderPath) -> Result<(), VaultError> {
+        if to.is_root() {
+            return Err(VaultError::InvalidPath(self.root.clone()));
+        }
+        let mut state = self.lock();
+        let id = self.folder_id(&state, from)?;
+        if from.contains(to.as_path()) {
+            return Err(VaultError::InvalidName("A folder cannot be moved into itself.".into()));
+        }
+        if state.view.by_path.contains_key(to.as_path()) {
+            return Err(VaultError::Conflict(self.root.join(to.as_path())));
+        }
+        let parent = self.ensure_folder(&mut state, &to.parent().unwrap_or_default())?;
+        let name = last_name(to.as_path())?;
+        let key = id.file_name();
+        let entry = state.entries[&key].clone();
+        let file = self.root.join(&entry.file);
+        let bytes = fs::read(&file).map_err(|e| io_error(&file, e))?;
+        let header = ObjectHeader::open(&self.keys, id, &bytes).map_err(|e| crypto_error(&file, e))?;
+        let mut object = header.reseal(&self.keys, parent, name).map_err(|e| crypto_error(&file, e))?;
+        object.extend_from_slice(&bytes[HEADER_LEN..]);
+        atomic_write(&file, &object, None)?;
+        let metadata = Metadata { kind: ObjectKind::Folder, parent, name: name.to_string() };
+        let stamp = stamp_of(&file)?;
+        state.record(key, Entry { metadata, stamp, ..entry });
+        Ok(())
+    }
+
+    /// Trashes the folder's object and every object below it, found by parent IDs,
+    /// so hidden entries and conflict copies go too. Files go first and the folder
+    /// last: if this stops part way, what is left still shows in its folder.
+    pub(crate) fn trash_folder(
+        &self,
+        folder: &FolderPath,
+        mut trash: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<(), VaultError> {
+        let mut state = self.lock();
+        let id = self.folder_id(&state, folder)?;
+        let mut children: HashMap<ObjectId, Vec<&str>> = HashMap::new();
+        for (key, entry) in &state.entries {
+            children.entry(entry.metadata.parent).or_default().push(key);
+            if entry.id == id && entry.conflict.is_some() {
+                children.entry(id).or_default().push(key);
+            }
+        }
+        let mut folders = vec![id];
+        let mut seen = HashSet::from([id]);
+        let mut files = Vec::new();
+        let mut at = 0;
+        while let Some(&current) = folders.get(at) {
+            at += 1;
+            for &key in children.get(&current).into_iter().flatten() {
+                let entry = &state.entries[key];
+                if entry.metadata.kind == ObjectKind::Folder && entry.conflict.is_none() {
+                    if seen.insert(entry.id) {
+                        folders.push(entry.id);
+                    }
+                } else {
+                    files.push(key.to_string());
+                }
+            }
+        }
+        let order: Vec<String> = files.into_iter().chain(folders.iter().rev().map(ObjectId::file_name)).collect();
+        for key in order {
+            let Some(entry) = state.entries.get(&key) else { continue };
+            let file = self.root.join(&entry.file);
+            if let Err(e) = trash(&file) {
+                state.rebuild();
+                return Err(io_error(&file, e));
+            }
+            state.entries.remove(&key);
+        }
+        state.rebuild();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::TempDir;
+    use crate::vault::{DiskState, Vault};
+
+    /// Small Argon2id settings so that tests run quickly.
+    const FAST: Argon2Settings = Argon2Settings { memory_kib: 64, iterations: 1, parallelism: 1 };
+    const PASSPHRASE: &str = "a long test passphrase";
+
+    fn note(path: &str) -> NotePath {
+        NotePath::new(path).unwrap()
+    }
+
+    fn folder(path: &str) -> FolderPath {
+        FolderPath::new(path).unwrap()
+    }
+
+    fn new_vault(dir: &TempDir) -> Vault {
+        Vault::create_encrypted(dir.path(), PASSPHRASE, FAST).unwrap().0
+    }
+
+    fn reopen(dir: &TempDir) -> Vault {
+        let key = Vault::key_file(dir.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap();
+        Vault::unlock(dir.path(), &key).unwrap()
+    }
+
+    fn keys(dir: &TempDir) -> VaultKeys {
+        Vault::key_file(dir.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap().vault_keys()
+    }
+
+    /// Writes an object directly, as another device would.
+    fn put_object(dir: &TempDir, keys: &VaultKeys, id: ObjectId, metadata: Metadata, content: &[u8]) {
+        let path = dir.path().join(id.relative_path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, seal_object(keys, id, &metadata, content).unwrap()).unwrap();
+    }
+
+    fn id(byte: u8) -> ObjectId {
+        ObjectId::from_bytes([byte; 16])
+    }
+
+    fn paths(tree: &VaultTree) -> (Vec<String>, Vec<String>) {
+        let show = |p: &Path| p.display().to_string();
+        (
+            tree.folders.iter().map(|f| show(f.as_path())).collect(),
+            tree.notes.iter().map(|n| show(n.as_path())).collect(),
+        )
+    }
+
+    /// Every file under the vault folder, concatenated.
+    fn all_bytes(dir: &Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(all_bytes(&path));
+            } else {
+                out.extend(fs::read(&path).unwrap());
+                out.extend(path.to_string_lossy().as_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn opening_an_encrypted_vault_as_a_folder_is_refused() {
+        let dir = TempDir::new();
+        new_vault(&dir);
+        assert!(matches!(Vault::open(dir.path()), Err(VaultError::Locked(_))));
+        assert!(Vault::is_encrypted_folder(dir.path()).unwrap());
+
+        let plain = TempDir::new();
+        assert!(!Vault::open(plain.path()).unwrap().is_encrypted());
+        assert!(matches!(Vault::create_encrypted(dir.path(), PASSPHRASE, FAST), Err(VaultError::NotEmpty(_))));
+    }
+
+    #[test]
+    fn a_keys_file_without_settings_is_not_opened_as_plaintext() {
+        let dir = TempDir::new();
+        new_vault(&dir);
+        fs::remove_file(dir.path().join(VAULT_FILE)).unwrap();
+        assert!(matches!(Vault::open(dir.path()), Err(VaultError::Unsupported(..))));
+    }
+
+    #[test]
+    fn notes_and_folders_survive_reopening_and_leave_no_plaintext() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("Health/Biopsy results.md"), "Benign, thankfully.", None).unwrap();
+        vault.create_folder(&folder("Empty")).unwrap();
+        assert!(vault.issues().is_empty());
+
+        let vault = reopen(&dir);
+        let (folders, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(folders, ["Empty", "Health"]);
+        assert_eq!(notes, ["Health/Biopsy results.md"]);
+        assert_eq!(vault.read_note(&note("Health/Biopsy results.md")).unwrap().text, "Benign, thankfully.");
+
+        let bytes = all_bytes(dir.path());
+        for secret in ["Biopsy", "Health", "Benign", "Empty"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} is visible on disk");
+        }
+    }
+
+    #[test]
+    fn writes_detect_concurrent_changes() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        let a = note("a.md");
+        let v1 = vault.write_note(&a, "one", None).unwrap();
+        assert!(matches!(vault.write_note(&a, "again", None), Err(VaultError::Conflict(_))));
+
+        // Another device changes the note.
+        let other = reopen(&dir);
+        other.write_note(&a, "two", Some(v1)).unwrap();
+        assert!(matches!(vault.write_note(&a, "mine", Some(v1)), Err(VaultError::Conflict(_))));
+        assert!(matches!(vault.check_note(&a, v1).unwrap(), DiskState::Changed(n) if n.text == "two"));
+    }
+
+    #[test]
+    fn renames_and_moves_rewrite_only_the_header() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("a.md"), &"x".repeat(10_000), None).unwrap();
+        // The note's object file: the only object that is not a folder.
+        let object = |vault: &Vault| {
+            let state = vault.encrypted_store().unwrap().lock();
+            let entry = state.entries.values().find(|e| e.metadata.kind == ObjectKind::Note).unwrap();
+            fs::read(dir.path().join(&entry.file)).unwrap()
+        };
+        let before = object(&vault);
+        vault.rename_note(&note("a.md"), &note("deep/er/b.md")).unwrap();
+        let after = object(&vault);
+        assert_eq!(before[HEADER_LEN..], after[HEADER_LEN..]);
+        assert_ne!(before[..HEADER_LEN], after[..HEADER_LEN]);
+
+        vault.rename_folder(&folder("deep"), &folder("top")).unwrap();
+        let (folders, notes) = paths(&reopen(&dir).scan().unwrap());
+        assert_eq!(folders, ["top", "top/er"]);
+        assert_eq!(notes, ["top/er/b.md"]);
+
+        vault.write_note(&note("c.md"), "", None).unwrap();
+        assert!(matches!(vault.rename_note(&note("c.md"), &note("top/er/b.md")), Err(VaultError::Conflict(_))));
+        assert!(vault.rename_folder(&folder("top"), &folder("top/er/inside")).is_err());
+    }
+
+    #[test]
+    fn duplicates_are_shown_side_by_side() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        let keys = keys(&dir);
+        let meta = |name: &str| Metadata { kind: ObjectKind::Note, parent: ObjectId::ROOT, name: name.into() };
+        put_object(&dir, &keys, id(2), meta("a.md"), b"second");
+        put_object(&dir, &keys, id(1), meta("a.md"), b"first");
+        put_object(&dir, &keys, id(3), meta("a (duplicate).md"), b"real name");
+
+        let (_, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(notes, ["a (duplicate 2).md", "a (duplicate).md", "a.md"]);
+        assert_eq!(vault.read_note(&note("a.md")).unwrap().text, "first");
+        assert_eq!(vault.read_note(&note("a (duplicate).md")).unwrap().text, "real name");
+        assert_eq!(vault.read_note(&note("a (duplicate 2).md")).unwrap().text, "second");
+        assert_eq!(
+            vault.issues(),
+            [VaultIssue::Duplicate { path: "a (duplicate 2).md".into(), name: "a.md".into() }]
+        );
+
+        // Renaming the duplicate resolves it.
+        vault.rename_note(&note("a (duplicate 2).md"), &note("b.md")).unwrap();
+        assert!(vault.issues().is_empty());
+    }
+
+    #[test]
+    fn orphans_and_cycles_go_to_recovered() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        let keys = keys(&dir);
+        let folder_meta = |parent, name: &str| Metadata { kind: ObjectKind::Folder, parent, name: name.into() };
+        // A note whose folder was deleted on another device.
+        let lost = Metadata { kind: ObjectKind::Note, parent: id(9), name: "lost.md".into() };
+        put_object(&dir, &keys, id(5), lost, b"still here");
+        // Two folders moved into each other on two devices.
+        put_object(&dir, &keys, id(1), folder_meta(id(2), "A"), b"");
+        put_object(&dir, &keys, id(2), folder_meta(id(1), "B"), b"");
+        // Someone already has a folder named Recovered.
+        vault.create_folder(&folder("Recovered")).unwrap();
+
+        let (folders, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(folders, ["Recovered", "Recovered 2", "Recovered 2/A", "Recovered 2/A/B"]);
+        assert_eq!(notes, ["Recovered 2/lost.md"]);
+        let issues = vault.issues();
+        assert!(issues.contains(&VaultIssue::Orphan { path: "Recovered 2/lost.md".into() }));
+        assert!(issues.contains(&VaultIssue::Cycle { path: "Recovered 2/A".into() }));
+
+        // Nothing can be created in the virtual folder; items can be moved out.
+        assert!(vault.write_note(&note("Recovered 2/new.md"), "", None).is_err());
+        assert!(vault.rename_folder(&folder("Recovered 2"), &folder("Other")).is_err());
+        vault.rename_note(&note("Recovered 2/lost.md"), &note("found.md")).unwrap();
+        vault.rename_folder(&folder("Recovered 2/A"), &folder("A")).unwrap();
+        let (folders, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(folders, ["A", "A/B", "Recovered"]);
+        assert_eq!(notes, ["found.md"]);
+        assert!(vault.issues().is_empty());
+    }
+
+    #[test]
+    fn conflict_copies_are_shown_like_in_plaintext_vaults() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("n.md"), "mine", None).unwrap();
+        let entry = vault.encrypted_store().unwrap().lock().entries.values().next().unwrap().clone();
+        let original = dir.path().join(&entry.file);
+        let copy = original.with_file_name(format!("{}.sync-conflict-20261214-093015-ABCD2EF.vmo", entry.id));
+        fs::copy(&original, &copy).unwrap();
+
+        let (_, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(notes, ["n.md", "n.sync-conflict-20261214-093015-ABCD2EF.md"]);
+        let copy_note = note("n.sync-conflict-20261214-093015-ABCD2EF.md");
+        assert_eq!(vault.read_note(&copy_note).unwrap().text, "mine");
+
+        // Keeping the copy under another name makes it an ordinary note.
+        vault.rename_note(&copy_note, &note("n (theirs).md")).unwrap();
+        assert!(!copy.exists());
+        let (_, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(notes, ["n (theirs).md", "n.md"]);
+    }
+
+    #[test]
+    fn damaged_objects_are_reported_and_the_rest_opens() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("good.md"), "fine", None).unwrap();
+        let bad = id(7).relative_path();
+        fs::create_dir_all(dir.path().join(&bad).parent().unwrap()).unwrap();
+        fs::write(dir.path().join(&bad), b"not an object").unwrap();
+
+        let vault = reopen(&dir);
+        let (_, notes) = paths(&vault.scan().unwrap());
+        assert_eq!(notes, ["good.md"]);
+        assert!(matches!(&vault.issues()[..], [VaultIssue::Damaged { object, .. }] if *object == bad));
+        assert_eq!(fs::read(dir.path().join(&bad)).unwrap(), b"not an object");
+    }
+
+    #[test]
+    fn trashing_a_folder_trashes_every_object_below_it() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("f/a.md"), "", None).unwrap();
+        vault.write_note(&note("f/g/b.md"), "", None).unwrap();
+        vault.write_note(&note("keep.md"), "", None).unwrap();
+        let mut trashed = Vec::new();
+        vault
+            .trash_folder(&folder("f"), |path| {
+                trashed.push(path.to_path_buf());
+                fs::remove_file(path)
+            })
+            .unwrap();
+        // Two notes, then folder g, then folder f.
+        assert_eq!(trashed.len(), 4);
+        let (folders, notes) = paths(&reopen(&dir).scan().unwrap());
+        assert!(folders.is_empty());
+        assert_eq!(notes, ["keep.md"]);
+    }
+
+    #[test]
+    fn changes_from_another_device_are_reported_by_path() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("a.md"), "", None).unwrap();
+        let store = vault.encrypted_store().unwrap();
+        assert!(store.refresh_changes().unwrap().is_empty());
+
+        let other = reopen(&dir);
+        other.rename_note(&note("a.md"), &note("f/b.md")).unwrap();
+        let changed = store.refresh_changes().unwrap();
+        let expected: BTreeSet<PathBuf> = ["a.md", "f", "f/b.md"].into_iter().map(PathBuf::from).collect();
+        assert_eq!(changed, expected);
+    }
+
+    #[test]
+    fn list_files_reports_object_stamps_by_path() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("a/n.md"), "12345", None).unwrap();
+        vault.write_note(&note("top.md"), "", None).unwrap();
+        let files = vault.list_files(Path::new("a")).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, PathBuf::from("a/n.md"));
+        assert!(files[0].stamp.size > HEADER_LEN as u64);
+        assert_eq!(vault.list_files(Path::new("")).unwrap().len(), 2);
+    }
+}
