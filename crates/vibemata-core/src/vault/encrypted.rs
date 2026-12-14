@@ -20,6 +20,10 @@
 //! - **Objects that do not decrypt** are left untouched and reported.
 //!
 //! These are listed by [`VaultIssue`].
+//!
+//! The decrypted headers can be kept in a snapshot in the device's cache, sealed
+//! with the vault's local key, so that unlocking reads only objects that changed
+//! since (ADR-0012, "Inside the core").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -28,9 +32,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
-    Argon2Settings, CryptoError, ENCRYPTION_FORMAT, HEADER_LEN, KeyFile, MasterKey, Metadata, ObjectFileName,
+    Argon2Settings, CryptoError, ENCRYPTION_FORMAT, HEADER_LEN, KeyFile, LocalKey, MasterKey, Metadata, ObjectFileName,
     ObjectHeader, ObjectId, ObjectKind, RecoveryKey, VaultKeys, seal_object,
 };
 
@@ -136,6 +143,10 @@ struct State {
     entries: BTreeMap<String, Entry>,
     damaged: BTreeMap<String, Damaged>,
     view: View,
+    /// Counts changes to `entries`, to save the tree snapshot only when needed.
+    changes: u64,
+    /// The value of `changes` when the snapshot was last saved or loaded.
+    saved_changes: Option<u64>,
 }
 
 /// A note's object, read and with its header decrypted.
@@ -157,7 +168,118 @@ impl Located {
 pub(crate) struct EncryptedStore {
     root: PathBuf,
     keys: VaultKeys,
+    /// Where the tree snapshot is kept, if anywhere.
+    tree_cache: Option<PathBuf>,
     state: Mutex<State>,
+}
+
+impl Drop for EncryptedStore {
+    /// Locking the vault or closing the app keeps the snapshot current.
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        save_tree_snapshot(state, self.tree_cache.as_deref(), &self.keys.local_key());
+    }
+}
+
+/// Bumped whenever the snapshot's content changes shape; older snapshots are ignored.
+const TREE_SNAPSHOT_VERSION: u32 = 1;
+const TREE_SNAPSHOT_PURPOSE: &str = "tree";
+/// Objects modified this close to when the snapshot was written may have changed
+/// again within the same timestamp; their headers are read again (as the index does).
+const RACY_WINDOW_NS: i128 = 2_000_000_000;
+
+#[derive(Serialize, Deserialize)]
+struct TreeSnapshot {
+    version: u32,
+    written_ns: i128,
+    entries: Vec<CachedEntry>,
+}
+
+/// An [`Entry`]; the ID, conflict marker and object path follow from `key`.
+#[derive(Serialize, Deserialize)]
+struct CachedEntry {
+    key: String,
+    kind: u8,
+    parent: [u8; 16],
+    name: String,
+    size: u64,
+    modified_ns: i128,
+    inode: u64,
+}
+
+fn now_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| i128::try_from(since.as_nanos()).unwrap_or(i128::MAX))
+}
+
+/// Saves the tree snapshot if the entries changed since it was last saved. A
+/// snapshot is only a cache: failures are ignored, and the next unlock reads
+/// every header again.
+fn save_tree_snapshot(state: &mut State, path: Option<&Path>, key: &LocalKey) {
+    let Some(path) = path else { return };
+    if state.saved_changes == Some(state.changes) {
+        return;
+    }
+    let snapshot = TreeSnapshot {
+        version: TREE_SNAPSHOT_VERSION,
+        written_ns: now_ns(),
+        entries: state
+            .entries
+            .iter()
+            .map(|(key, e)| CachedEntry {
+                key: key.clone(),
+                kind: e.metadata.kind.to_byte(),
+                parent: *e.metadata.parent.as_bytes(),
+                name: e.metadata.name.clone(),
+                size: e.stamp.file.size,
+                modified_ns: e.stamp.file.modified_ns,
+                inode: e.stamp.inode,
+            })
+            .collect(),
+    };
+    let saved = postcard::to_allocvec(&snapshot)
+        .ok()
+        .and_then(|bytes| key.seal(TREE_SNAPSHOT_PURPOSE, &bytes).ok())
+        .is_some_and(|sealed| crate::state::write_private_atomically(path, &sealed).is_ok());
+    if saved {
+        state.saved_changes = Some(state.changes);
+    }
+}
+
+/// The entries of a tree snapshot, if `path` holds a usable one. Entries whose
+/// object was modified around the time of writing are left out, so they are read.
+fn load_tree_snapshot(path: &Path, key: &LocalKey) -> Option<BTreeMap<String, Entry>> {
+    let sealed = fs::read(path).ok()?;
+    let bytes = key.open(TREE_SNAPSHOT_PURPOSE, &sealed).ok()?;
+    let snapshot: TreeSnapshot = postcard::from_bytes(&bytes).ok()?;
+    if snapshot.version != TREE_SNAPSHOT_VERSION {
+        return None;
+    }
+    let mut entries = BTreeMap::new();
+    for cached in snapshot.entries {
+        if cached.modified_ns >= snapshot.written_ns - RACY_WINDOW_NS {
+            continue;
+        }
+        let parsed = ObjectFileName::parse(&cached.key)?;
+        let id = parsed.id();
+        let conflict = match parsed {
+            ObjectFileName::ConflictCopy(_) => Some(cached.key[26..cached.key.len() - 4].to_string()),
+            ObjectFileName::Object(_) => None,
+        };
+        let metadata = Metadata {
+            kind: ObjectKind::from_byte(cached.kind)?,
+            parent: ObjectId::from_bytes(cached.parent),
+            name: cached.name,
+        };
+        let stamp = ObjectStamp {
+            file: FileStamp { size: cached.size, modified_ns: cached.modified_ns },
+            inode: cached.inode,
+        };
+        let file = Path::new(OBJECTS).join(&id.to_string()[..2]).join(&cached.key);
+        entries.insert(cached.key, Entry { file, id, conflict, metadata, stamp });
+    }
+    Some(entries)
 }
 
 impl fmt::Debug for EncryptedStore {
@@ -217,6 +339,9 @@ impl State {
             Ok(_) => return Err(VaultError::InvalidPath(objects)),
             // Syncthing has not created it yet: no objects.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !self.entries.is_empty() {
+                    self.changes += 1;
+                }
                 self.entries.clear();
                 self.damaged.clear();
                 self.rebuild();
@@ -256,7 +381,11 @@ impl State {
                 seen.insert(name);
             }
         }
+        let count = self.entries.len();
         self.entries.retain(|name, _| seen.contains(name));
+        if self.entries.len() != count {
+            self.changes += 1;
+        }
         self.damaged.retain(|name, _| seen.contains(name));
         self.rebuild();
         Ok(())
@@ -294,9 +423,12 @@ impl State {
                 };
                 self.damaged.remove(name);
                 self.entries.insert(name.to_string(), Entry { file: relative, id, conflict, metadata, stamp });
+                self.changes += 1;
             }
             Err(reason) => {
-                self.entries.remove(name);
+                if self.entries.remove(name).is_some() {
+                    self.changes += 1;
+                }
                 self.damaged.insert(name.to_string(), Damaged { file: relative, stamp, reason });
             }
         }
@@ -308,6 +440,7 @@ impl State {
         let moved = self.entries.get(&key).is_none_or(|old| old.metadata != entry.metadata);
         self.damaged.remove(&key);
         self.entries.insert(key, entry);
+        self.changes += 1;
         if moved {
             self.rebuild();
         }
@@ -315,6 +448,7 @@ impl State {
 
     fn forget(&mut self, key: &str) {
         self.entries.remove(key);
+        self.changes += 1;
         self.rebuild();
     }
 
@@ -492,10 +626,31 @@ fn build_view(entries: &BTreeMap<String, Entry>, damaged: &BTreeMap<String, Dama
 }
 
 impl EncryptedStore {
-    pub(crate) fn unlock(root: &Path, master_key: &MasterKey) -> Result<Self, VaultError> {
-        let store = Self { root: root.to_path_buf(), keys: master_key.vault_keys(), state: Mutex::default() };
-        store.lock().refresh(&store.root, &store.keys)?;
+    /// Opens the vault, starting from the tree snapshot at `tree_cache` if it holds
+    /// a usable one, and keeps the snapshot there current.
+    pub(crate) fn unlock(root: &Path, master_key: &MasterKey, tree_cache: Option<&Path>) -> Result<Self, VaultError> {
+        let keys = master_key.vault_keys();
+        let mut state = State::default();
+        if let Some(entries) = tree_cache.and_then(|path| load_tree_snapshot(path, &keys.local_key())) {
+            state.entries = entries;
+            state.saved_changes = Some(state.changes);
+        }
+        let store = Self { root: root.to_path_buf(), keys, tree_cache: tree_cache.map(Path::to_path_buf), state: Mutex::new(state) };
+        // Releases the lock before the store is handed out.
+        drop(store.refresh_and_save()?);
         Ok(store)
+    }
+
+    /// Brings the tree up to date with the disk and saves the snapshot if it changed.
+    fn refresh_and_save(&self) -> Result<MutexGuard<'_, State>, VaultError> {
+        let mut state = self.lock();
+        state.refresh(&self.root, &self.keys)?;
+        save_tree_snapshot(&mut state, self.tree_cache.as_deref(), &self.keys.local_key());
+        Ok(state)
+    }
+
+    pub(crate) fn local_key(&self) -> LocalKey {
+        self.keys.local_key()
     }
 
     pub(crate) fn create(
@@ -519,7 +674,7 @@ impl EncryptedStore {
         // Written last: only a complete vault is marked as encrypted.
         let settings_text = format!("format_version = 1\nencryption = \"{ENCRYPTION_FORMAT}\"\n");
         atomic_write(&root.join(VAULT_FILE), settings_text.as_bytes(), None)?;
-        Ok((Self::unlock(root, &new.master_key)?, new.recovery_key))
+        Ok((Self::unlock(root, &new.master_key, None)?, new.recovery_key))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -537,10 +692,8 @@ impl EncryptedStore {
     /// Re-reads changed objects and returns the shown paths that were added,
     /// removed or changed, for the watcher (ADR-0006).
     pub(crate) fn refresh_changes(&self) -> Result<BTreeSet<PathBuf>, VaultError> {
-        let mut state = self.lock();
-        let before = state.snapshot();
-        state.refresh(&self.root, &self.keys)?;
-        let after = state.snapshot();
+        let before = self.lock().snapshot();
+        let after = self.refresh_and_save()?.snapshot();
         let mut changed: BTreeSet<PathBuf> =
             before.iter().filter(|(path, value)| after.get(*path) != Some(*value)).map(|(path, _)| path.clone()).collect();
         changed.extend(after.keys().filter(|path| !before.contains_key(*path)).cloned());
@@ -548,8 +701,7 @@ impl EncryptedStore {
     }
 
     pub(crate) fn scan(&self) -> Result<VaultTree, VaultError> {
-        let mut state = self.lock();
-        state.refresh(&self.root, &self.keys)?;
+        let state = self.refresh_and_save()?;
         let mut tree = VaultTree::default();
         for (path, node) in &state.view.by_path {
             match node {
@@ -610,6 +762,12 @@ impl EncryptedStore {
         let version = NoteVersion::of(&content);
         let text = String::from_utf8(content).map_err(|_| VaultError::NotUtf8(self.root.join(note.as_path())))?;
         Ok(Note { text, version })
+    }
+
+    /// The decrypted content of any file shown at `path`: a note or an attachment.
+    pub(crate) fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        let mut state = self.lock();
+        self.locate(&mut state, path)?.ok_or_else(|| self.not_found(path))?.content()
     }
 
     pub(crate) fn write_note(
@@ -1126,5 +1284,67 @@ mod tests {
         assert_eq!(files[0].path, PathBuf::from("a/n.md"));
         assert!(files[0].stamp.size > HEADER_LEN as u64);
         assert_eq!(vault.list_files(Path::new("")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_tree_snapshot_spares_reading_unchanged_headers() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("Private/plan.md"), "x", None).unwrap();
+        // Old enough that their stamps are trusted, unlike files just written.
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let (files, note_file) = {
+            let state = vault.encrypted_store().unwrap().lock();
+            let note = state.entries.values().find(|e| e.metadata.kind == ObjectKind::Note).unwrap();
+            let files: Vec<PathBuf> = state.entries.values().map(|e| dir.path().join(&e.file)).collect();
+            (files, dir.path().join(&note.file))
+        };
+        for file in &files {
+            File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        drop(vault);
+
+        let cache = TempDir::new();
+        let tree = cache.path().join("tree.sealed");
+        let key = Vault::key_file(dir.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap();
+        drop(Vault::unlock_with_cache(dir.path(), &key, &tree).unwrap());
+        let sealed = fs::read(&tree).unwrap();
+        assert!(!sealed.windows(7).any(|w| w == b"Private"));
+
+        // Damage the note's header in place, keeping the size, time and inode.
+        let mut file = File::options().write(true).open(&note_file).unwrap();
+        file.seek(SeekFrom::Start(200)).unwrap();
+        file.write_all(&[0xff; 64]).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+
+        // From the snapshot, the header is not read again…
+        let cached = Vault::unlock_with_cache(dir.path(), &key, &tree).unwrap();
+        assert_eq!(paths(&cached.scan().unwrap()).1, ["Private/plan.md"]);
+        assert!(cached.issues().is_empty());
+        // …while without it, every header is read.
+        let uncached = Vault::unlock(dir.path(), &key).unwrap();
+        assert!(matches!(&uncached.issues()[..], [VaultIssue::Damaged { .. }]));
+
+        // A snapshot sealed with another vault's key is ignored.
+        let other = TempDir::new();
+        let other_vault = new_vault(&other);
+        drop(other_vault);
+        let other_key = Vault::key_file(other.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap();
+        assert!(load_tree_snapshot(&tree, &other_key.vault_keys().local_key()).is_none());
+    }
+
+    #[test]
+    fn read_file_decrypts_notes_and_refuses_folders() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("f/n.md"), "body", None).unwrap();
+        assert_eq!(vault.read_file(Path::new("f/n.md")).unwrap(), b"body");
+        assert!(vault.read_file(Path::new("f")).is_err());
+        assert!(vault.read_file(Path::new("../n.md")).is_err());
+        assert!(vault.local_key().is_some());
     }
 }

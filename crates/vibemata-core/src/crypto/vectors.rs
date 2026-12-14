@@ -53,6 +53,7 @@ fn vectors() -> Vec<(&'static str, String)> {
         ("object_sha256", HEXLOWER.encode(&Sha256::digest(&object))),
         ("recovery_key", new.recovery_key.display().to_string()),
         ("keys_toml", new.key_file.to_toml()),
+        ("local_file", HEXLOWER.encode(&keys.local_key().seal_with("index", b"example", &mut CountingRandom::new()).unwrap())),
     ]
 }
 
@@ -91,6 +92,10 @@ wrapped_key = "87a87cde48df75c8506a1df8f95dd522747160db8f1412cd93c623b3b2f4abc2c
 nonce = "68696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
 wrapped_key = "2ca85e41a1bd3210f73029c4da638d800b2aa7f80b5b89b1d86c28694ceff379fbfa9f65a0779b9da2b51eeb8bfd6913"
 "#,
+    ),
+    (
+        "local_file",
+        "564d4e4c4f430100000102030405060708090a0b0c0d0e0f10111213141516174b907a28dac6561a6c10173da99c169636240ce97c145a",
     ),
 ];
 

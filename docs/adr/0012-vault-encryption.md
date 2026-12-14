@@ -115,10 +115,10 @@ Everything the app stores about an encrypted vault outside the vault is encrypte
 - the index snapshot (ADR-0011) and the object-tree snapshot;
 - workspace state (ADR-0008);
 - later, search indexes, embeddings, chat history and AI context (Requirements §4.1, §6);
-- these use the same cipher, as one encrypted file each. Their file names in the cache are already derived from the vault key and reveal nothing.
+- these use the same cipher, as one sealed file each (encrypted vault format §7). The key is derived from the master key with its own label, and each file's kind (`index`, `tree`, `state`) is authenticated, so one file cannot be passed off as another. The files are named after the vault folder and their kind, which reveals nothing the vault folder itself does not.
 
 Other plaintext that can reach the disk:
-- **Opening an attachment in another app** needs a plaintext copy. It is written to `$XDG_RUNTIME_DIR/vibemata/` on Linux (normally tmpfs, mode `0700`) or to the app's private cache on Android. It is deleted when the vault is locked or the app closes, and the user is warned the first time.
+- **Opening an attachment in another app** needs a plaintext copy. It is written to `$XDG_RUNTIME_DIR/vibemata/` on Linux (normally tmpfs, mode `0700`) or to the app's private cache on Android. It is deleted when the vault is locked or the app closes, and the user is warned the first time. Each process uses its own folder there; a folder left behind by a process that crashed is removed by the next one. Changes another app makes to a copy are not saved to the vault.
 - **OCR and audio files** (§4) follow the same rule.
 - **Unsaved edits** stay in memory only (ADR-0010).
 

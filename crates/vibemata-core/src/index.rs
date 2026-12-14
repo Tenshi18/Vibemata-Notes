@@ -16,6 +16,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::crypto::LocalKey;
 use crate::meta::{Link, LinkSyntax, NoteMeta, note_meta};
 use crate::state::write_private_atomically;
 use crate::vault::{FileStamp, FolderPath, NotePath, Vault, VaultError};
@@ -25,6 +26,8 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"VMNINDEX";
 /// Changed whenever the snapshot's content changes shape, including any type in
 /// [`NoteMeta`]; an older snapshot is then discarded and the index rebuilt.
 const SNAPSHOT_VERSION: u32 = 1;
+/// The purpose a snapshot is sealed under for an encrypted vault (ADR-0012).
+const SNAPSHOT_PURPOSE: &str = "index";
 /// Files modified this close to when a snapshot was written may have changed
 /// again within the same timestamp, so their stamps are not trusted (Git's
 /// "racily clean" entries).
@@ -247,8 +250,9 @@ impl VaultIndex {
 
     /// Writes the index to `path` (a per-device cache, ADR-0011): atomically,
     /// readable only by the user. Paths that are not UTF-8 are left out; they
-    /// are read again next time.
-    pub fn save_snapshot(&self, path: &Path) -> Result<(), SnapshotError> {
+    /// are read again next time. For an encrypted vault, pass its local key
+    /// ([`Vault::local_key`]): the snapshot is then sealed with it (ADR-0012).
+    pub fn save_snapshot(&self, path: &Path, key: Option<&LocalKey>) -> Result<(), SnapshotError> {
         let written_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| {
             i128::try_from(since.as_nanos()).unwrap_or(i128::MAX)
         });
@@ -270,19 +274,26 @@ impl VaultIndex {
         bytes.extend_from_slice(SNAPSHOT_MAGIC);
         bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         bytes.extend_from_slice(&body);
+        if let Some(key) = key {
+            bytes = key.seal(SNAPSHOT_PURPOSE, &bytes).map_err(|err| SnapshotError::Corrupt(err.to_string()))?;
+        }
         write_private_atomically(path, &bytes).map_err(SnapshotError::Io)
     }
 
     /// Reads an index written by [`VaultIndex::save_snapshot`]; `Ok(None)` if
     /// there is none. Pass it to [`VaultIndex::build`], which checks every file
     /// against it. Every path is validated like any other vault path, and files
-    /// modified around the time it was written are read again.
-    pub fn load_snapshot(path: &Path) -> Result<Option<Self>, SnapshotError> {
-        let bytes = match std::fs::read(path) {
+    /// modified around the time it was written are read again. `key` must be the
+    /// one it was saved with.
+    pub fn load_snapshot(path: &Path, key: Option<&LocalKey>) -> Result<Option<Self>, SnapshotError> {
+        let mut bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(SnapshotError::Io(err)),
         };
+        if let Some(key) = key {
+            bytes = key.open(SNAPSHOT_PURPOSE, &bytes).map_err(|err| SnapshotError::Corrupt(err.to_string()))?;
+        }
         let body = bytes
             .strip_prefix(SNAPSHOT_MAGIC.as_slice())
             .and_then(|rest| rest.split_first_chunk::<4>())
@@ -858,16 +869,38 @@ mod tests {
         let (dir, vault) = vault_with(&[("a.md", "#tag [[b]]"), ("b.md", ""), ("img.png", "")]);
         let index = VaultIndex::build(&vault, VaultIndex::default()).unwrap();
         let file = dir.path().join("cache/index.bin");
-        index.save_snapshot(&file).unwrap();
+        index.save_snapshot(&file, None).unwrap();
         let mode = fs::metadata(&file).unwrap().permissions();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
 
-        let loaded = VaultIndex::load_snapshot(&file).unwrap().unwrap();
+        let loaded = VaultIndex::load_snapshot(&file, None).unwrap().unwrap();
         assert_eq!(loaded.notes_with_tag("tag"), [note("a.md")]);
         assert_eq!(resolve_all(&loaded, "a.md"), [to_note("b.md")]);
         assert!(loaded.attachments.contains_key(Path::new("img.png")));
         // Just written, so every stamp is within the racy window: not trusted.
         assert!(loaded.notes.values().all(|note| note.stamp == FileStamp::default()));
+    }
+
+    #[test]
+    fn sealed_snapshots_reveal_nothing_and_need_their_key() {
+        use crate::crypto::LocalKey;
+        use zeroize::Zeroizing;
+
+        let (dir, vault) = vault_with(&[("Secret plan.md", "#private")]);
+        let index = VaultIndex::build(&vault, VaultIndex::default()).unwrap();
+        let file = dir.path().join("cache/index.sealed");
+        let key = LocalKey::new(Zeroizing::new([1; 32]));
+        index.save_snapshot(&file, Some(&key)).unwrap();
+
+        let bytes = fs::read(&file).unwrap();
+        for secret in ["Secret plan", "private"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} is readable");
+        }
+        let loaded = VaultIndex::load_snapshot(&file, Some(&key)).unwrap().unwrap();
+        assert_eq!(loaded.notes_with_tag("private"), [note("Secret plan.md")]);
+        let other = LocalKey::new(Zeroizing::new([2; 32]));
+        assert!(matches!(VaultIndex::load_snapshot(&file, Some(&other)), Err(SnapshotError::Corrupt(_))));
+        assert!(matches!(VaultIndex::load_snapshot(&file, None), Err(SnapshotError::Corrupt(_))));
     }
 
     #[test]
@@ -879,23 +912,23 @@ mod tests {
         let old = FileStamp { modified_ns: stamp.modified_ns - 60_000_000_000, ..stamp };
         index.notes.get_mut(&note("a.md")).unwrap().stamp = old;
         let file = dir.path().join("index.bin");
-        index.save_snapshot(&file).unwrap();
-        assert_eq!(VaultIndex::load_snapshot(&file).unwrap().unwrap().notes[&note("a.md")].stamp, old);
+        index.save_snapshot(&file, None).unwrap();
+        assert_eq!(VaultIndex::load_snapshot(&file, None).unwrap().unwrap().notes[&note("a.md")].stamp, old);
     }
 
     #[test]
     fn missing_foreign_or_tampered_snapshots_are_not_used() {
         let dir = TempDir::new();
         let file = dir.path().join("index.bin");
-        assert!(VaultIndex::load_snapshot(&file).unwrap().is_none());
+        assert!(VaultIndex::load_snapshot(&file, None).unwrap().is_none());
 
         fs::write(&file, b"garbage").unwrap();
-        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
+        assert!(matches!(VaultIndex::load_snapshot(&file, None), Err(SnapshotError::Corrupt(_))));
 
         let mut other_version = SNAPSHOT_MAGIC.to_vec();
         other_version.extend_from_slice(&(SNAPSHOT_VERSION + 1).to_le_bytes());
         fs::write(&file, other_version).unwrap();
-        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
+        assert!(matches!(VaultIndex::load_snapshot(&file, None), Err(SnapshotError::Corrupt(_))));
 
         // A path leading out of the vault is refused, not trusted.
         let snapshot = Snapshot {
@@ -907,7 +940,7 @@ mod tests {
         bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         bytes.extend_from_slice(&postcard::to_allocvec(&snapshot).unwrap());
         fs::write(&file, bytes).unwrap();
-        assert!(matches!(VaultIndex::load_snapshot(&file), Err(SnapshotError::Corrupt(_))));
+        assert!(matches!(VaultIndex::load_snapshot(&file, None), Err(SnapshotError::Corrupt(_))));
     }
 
     #[test]

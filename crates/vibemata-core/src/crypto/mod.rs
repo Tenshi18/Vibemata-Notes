@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 mod id;
 mod keys;
+mod local;
 mod object;
 mod padme;
 mod stream;
@@ -25,6 +26,7 @@ mod vectors;
 
 pub use id::{ObjectFileName, ObjectId};
 pub use keys::{Argon2Settings, KeyFile, MasterKey, NewKeys, RecoveryKey, VaultKeys};
+pub use local::LocalKey;
 pub use object::{HEADER_LEN, MAX_NAME_LEN, Metadata, ObjectHeader, ObjectKind, seal_object};
 
 /// The value of `encryption` in `.vibemata/vault.toml` for this format.

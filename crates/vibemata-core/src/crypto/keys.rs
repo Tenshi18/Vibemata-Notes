@@ -12,6 +12,7 @@ use sha2::Sha256;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
+use super::local::LocalKey;
 use super::{CryptoError, KEY_LEN, NONCE_LEN, OsRandom, Random, malformed, open_key, random_array, random_key, seal};
 
 /// The value of `format` in `keys.toml`.
@@ -21,6 +22,7 @@ const WRAPPED_LEN: usize = KEY_LEN + super::TAG_LEN;
 
 /// HKDF-SHA-256 `info` labels. The master key itself never encrypts anything.
 const INFO_KEY_WRAP: &[u8] = b"vmn-e2ee-1 key-wrap";
+const INFO_LOCAL: &[u8] = b"vmn-e2ee-1 local";
 const INFO_RECOVERY: &[u8] = b"vmn-keys-1 recovery";
 
 /// Associated data of the two wrapped copies of the master key.
@@ -52,7 +54,7 @@ impl MasterKey {
 
     /// The keys used for the vault's objects.
     pub fn vault_keys(&self) -> VaultKeys {
-        VaultKeys { wrap: hkdf_expand(&self.0, INFO_KEY_WRAP) }
+        VaultKeys { wrap: hkdf_expand(&self.0, INFO_KEY_WRAP), local: LocalKey::new(hkdf_expand(&self.0, INFO_LOCAL)) }
     }
 }
 
@@ -65,9 +67,15 @@ impl fmt::Debug for MasterKey {
 /// Keys derived from the master key, one for each purpose.
 pub struct VaultKeys {
     wrap: Zeroizing<[u8; KEY_LEN]>,
+    local: LocalKey,
 }
 
 impl VaultKeys {
+    /// Encrypts what this device keeps about the vault outside it.
+    pub fn local_key(&self) -> LocalKey {
+        self.local.clone()
+    }
+
     /// Wraps and unwraps the file key of each object.
     pub(crate) fn wrap_key(&self) -> &[u8; KEY_LEN] {
         &self.wrap

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::LocalKey;
+
 /// Written into every state file, so later versions can migrate old files.
 pub const FORMAT_VERSION: u32 = 1;
 /// Vaults listed in [`AppState::recent_vaults`].
@@ -229,6 +231,33 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<(), StateError> {
     write_private_atomically(path, text.as_bytes()).map_err(|err| StateError::Io(path.to_path_buf(), err))
 }
 
+/// Like [`load`], for a file written by [`save_sealed`]: the state of an encrypted
+/// vault, sealed with its local key (ADR-0012). A file that does not decrypt is
+/// [`StateError::Corrupt`], so callers start fresh.
+pub fn load_sealed<T: DeserializeOwned>(path: &Path, key: &LocalKey) -> Result<Option<T>, StateError> {
+    let sealed = match fs::read(path) {
+        Ok(sealed) => sealed,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StateError::Io(path.to_path_buf(), err)),
+    };
+    let corrupt = |reason: String| StateError::Corrupt(path.to_path_buf(), reason);
+    let bytes = key.open(SEALED_STATE_PURPOSE, &sealed).map_err(|err| corrupt(err.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|err| corrupt(err.to_string()))?;
+    toml::from_str(&text).map(Some).map_err(|err| corrupt(err.to_string()))
+}
+
+/// Like [`save`], sealing the file with an encrypted vault's local key, so note
+/// paths and positions cannot be read while the vault is locked (ADR-0012).
+pub fn save_sealed<T: Serialize>(path: &Path, value: &T, key: &LocalKey) -> Result<(), StateError> {
+    let text = toml::to_string_pretty(value).map_err(|err| StateError::Corrupt(path.to_path_buf(), err.to_string()))?;
+    let sealed =
+        key.seal(SEALED_STATE_PURPOSE, text.as_bytes()).map_err(|err| StateError::Corrupt(path.to_path_buf(), err.to_string()))?;
+    write_private_atomically(path, &sealed).map_err(|err| StateError::Io(path.to_path_buf(), err))
+}
+
+/// The purpose sealed state files are bound to.
+const SEALED_STATE_PURPOSE: &str = "state";
+
 /// Writes a per-device file atomically (temporary file, then rename), creating
 /// its directory. Both are private to the user: the directory 0700, the file
 /// 0600. Also used for caches (ADR-0011).
@@ -268,6 +297,25 @@ mod tests {
         assert_eq!(load::<WorkspaceState>(&path).unwrap(), Some(state));
         let mode = fs::metadata(&path).unwrap().permissions();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sealed_state_needs_its_key_and_reveals_no_paths() {
+        use zeroize::Zeroizing;
+
+        let dir = TempDir::new();
+        let file = dir.path().join("workspace.sealed");
+        let key = LocalKey::new(Zeroizing::new([1; 32]));
+        let state = WorkspaceState { open_note: Some("Health/Biopsy results.md".into()), ..WorkspaceState::default() };
+        save_sealed(&file, &state, &key).unwrap();
+
+        let bytes = fs::read(&file).unwrap();
+        assert!(!bytes.windows(6).any(|w| w == b"Biopsy"));
+        let loaded: WorkspaceState = load_sealed(&file, &key).unwrap().unwrap();
+        assert_eq!(loaded.open_note.as_deref(), Some("Health/Biopsy results.md"));
+        let other = LocalKey::new(Zeroizing::new([2; 32]));
+        assert!(matches!(load_sealed::<WorkspaceState>(&file, &other), Err(StateError::Corrupt(..))));
+        assert!(load_sealed::<WorkspaceState>(&dir.path().join("missing"), &key).unwrap().is_none());
     }
 
     #[test]

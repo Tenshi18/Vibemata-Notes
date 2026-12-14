@@ -145,11 +145,13 @@ impl Ui {
             state.indexing.running = true;
             (vault, state.index.clone(), state.indexing.generation)
         };
-        let snapshot = workspace::index_snapshot_path(vault.root());
+        // An encrypted vault's snapshot is sealed with its local key (ADR-0012).
+        let key = vault.local_key();
+        let snapshot = workspace::index_snapshot_path(vault.root(), key.is_some());
         let (sender, receiver) = async_channel::bounded(1);
         let spawned = std::thread::Builder::new().name("vault-index".into()).spawn(move || {
             let started = std::time::Instant::now();
-            let previous = previous.unwrap_or_else(|| match snapshot.as_deref().map(VaultIndex::load_snapshot) {
+            let previous = previous.unwrap_or_else(|| match snapshot.as_deref().map(|path| VaultIndex::load_snapshot(path, key.as_ref())) {
                 Some(Ok(Some(index))) => index,
                 Some(Err(err)) => {
                     eprintln!("vibemata: {err}");
@@ -163,7 +165,7 @@ impl Ui {
                 format!("index {notes} notes: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0)
             });
             if let (Ok(index), Some(snapshot)) = (&result, &snapshot)
-                && let Err(err) = index.save_snapshot(snapshot)
+                && let Err(err) = index.save_snapshot(snapshot, key.as_ref())
             {
                 eprintln!("vibemata: {err}");
             }

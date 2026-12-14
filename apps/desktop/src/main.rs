@@ -1035,7 +1035,7 @@ impl Ui {
         self.save_state();
         let (source_mode, open_note) = {
             let mut persistence = self.persistence.borrow_mut();
-            let workspace = persistence.open_vault(vault.root());
+            let workspace = persistence.open_vault(vault.root(), vault.local_key());
             (workspace.source_mode, workspace.open_note.clone())
         };
 

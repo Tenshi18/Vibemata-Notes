@@ -50,8 +50,9 @@ The master key `MK` is 32 random bytes, created when the vault is created. It is
 | Key | Derivation | Use |
 |---|---|---|
 | key-wrapping key `KWK` | `kdf(MK, "vmn-e2ee-1 key-wrap")` | Seals each object's file key (§4.2) |
+| local key `LK` | `kdf(MK, "vmn-e2ee-1 local")` | Seals what a device keeps about the vault outside it (§7) |
 
-Labels are ASCII strings, used as given. Labels starting with `vmn-e2ee-1 ` are reserved for later keys, such as the key for encrypted local caches.
+Labels are ASCII strings, used as given. Other labels starting with `vmn-e2ee-1 ` are reserved for later keys.
 
 ### 3.2 `keys.toml`
 
@@ -225,6 +226,27 @@ wrapped_key = "87a87cde48df75c8506a1df8f95dd522747160db8f1412cd93c623b3b2f4abc2c
 nonce = "68696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
 wrapped_key = "2ca85e41a1bd3210f73029c4da638d800b2aa7f80b5b89b1d86c28694ceff379fbfa9f65a0779b9da2b51eeb8bfd6913"
 ```
+
+Local key and a sealed local file (§7) for the same master key. The file has purpose `index` and data `example` (7 bytes), and its nonce is the first random draw, `000102…17`:
+
+| Value | Result |
+|---|---|
+| `LK` | `763caaa1808390132a373b2702fb17ddbfc2ad7ca72058921016e3794b4ada96` |
+| Sealed file | `564d4e4c4f430100000102030405060708090a0b0c0d0e0f10111213141516174b907a28dac6561a6c10173da99c169636240ce97c145a` |
+
+## 7. Local files (not synced)
+
+A device keeps some data about an encrypted vault outside it: the index snapshot, the object-tree snapshot and the workspace state. These files never leave the device and are not needed to read a vault. They are described here so that their protection can be checked.
+
+- **Sealed local file:** `"VMNLOC" ‖ u16(1) ‖ nonce (24) ‖ seal(LK, nonce, bytes 0..8 ‖ purpose, data)`.
+  - The purpose is an ASCII label: `index`, `tree` or `state`. A file sealed for one purpose does not open as another.
+  - The nonce is random for each write.
+- **Where the desktop app keeps them:**
+  - `$XDG_CACHE_HOME/vibemata/<vault key>/index.sealed` and `tree.sealed`;
+  - `$XDG_STATE_HOME/vibemata/vaults/<vault key>/workspace.sealed`.
+
+  `<vault key>` is the vault folder's name plus a hash of its path. It reveals nothing that the vault folder itself does not.
+- **Contents after decryption** are the app's own serializations, which change between versions. A file that does not decrypt, or has an unknown version, is ignored and rebuilt.
 
 ## Open questions
 

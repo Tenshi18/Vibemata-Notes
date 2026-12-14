@@ -18,10 +18,12 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, MasterKey, RecoveryKey};
+use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, LocalKey, MasterKey, RecoveryKey};
 
+mod copies;
 mod encrypted;
 
+pub use copies::PlaintextCopies;
 pub(crate) use encrypted::{EncryptedStore, OBJECTS as OBJECTS_DIR};
 pub use encrypted::VaultIssue;
 
@@ -351,11 +353,26 @@ impl Vault {
     /// Reads the header of every object to build the folder tree. Objects that do
     /// not decrypt are reported by [`Vault::issues`]; the rest of the vault opens.
     pub fn unlock(root: impl AsRef<Path>, master_key: &MasterKey) -> Result<Self, VaultError> {
-        let root = canonical_folder(root.as_ref())?;
+        Self::unlock_inner(root.as_ref(), master_key, None)
+    }
+
+    /// Like [`Vault::unlock`], keeping a snapshot of the decrypted object headers in
+    /// `tree_cache`, a file in the device's cache, sealed with the vault's local key.
+    /// Later unlocks then read only the objects that changed since (ADR-0012).
+    pub fn unlock_with_cache(
+        root: impl AsRef<Path>,
+        master_key: &MasterKey,
+        tree_cache: &Path,
+    ) -> Result<Self, VaultError> {
+        Self::unlock_inner(root.as_ref(), master_key, Some(tree_cache))
+    }
+
+    fn unlock_inner(root: &Path, master_key: &MasterKey, tree_cache: Option<&Path>) -> Result<Self, VaultError> {
+        let root = canonical_folder(root)?;
         if !is_encrypted_vault(&root)? {
             return Err(VaultError::Unsupported(root, "it is not an encrypted vault".into()));
         }
-        let store = EncryptedStore::unlock(&root, master_key)?;
+        let store = EncryptedStore::unlock(&root, master_key, tree_cache)?;
         Ok(Self { root, encrypted: Some(Arc::new(store)) })
     }
 
@@ -378,6 +395,38 @@ impl Vault {
 
     pub fn is_encrypted(&self) -> bool {
         self.encrypted.is_some()
+    }
+
+    /// The key that seals everything kept about an encrypted vault outside it: the
+    /// index snapshot and workspace state (ADR-0012). `None` for ordinary folders,
+    /// whose caches are not encrypted.
+    pub fn local_key(&self) -> Option<LocalKey> {
+        self.encrypted.as_ref().map(|store| store.local_key())
+    }
+
+    /// The bytes of a visible file in the vault, a note or an attachment, decrypted
+    /// in an encrypted vault.
+    pub fn read_file(&self, path: &Path) -> Result<Vec<u8>, VaultError> {
+        if let Some(store) = &self.encrypted {
+            let path = FolderPath::new(path)?;
+            return store.read_file(path.as_path());
+        }
+        let path = self.checked_file(path)?;
+        fs::read(&path).map_err(|e| io_error(&path, e))
+    }
+
+    /// The absolute path of a visible regular file in an ordinary vault.
+    fn checked_file(&self, path: &Path) -> Result<PathBuf, VaultError> {
+        let relative = FolderPath::new(path)?;
+        if relative.is_root() {
+            return Err(VaultError::InvalidPath(path.to_path_buf()));
+        }
+        let path = self.checked(relative.as_path())?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
+        if !meta.is_file() {
+            return Err(VaultError::InvalidPath(path));
+        }
+        Ok(path)
     }
 
     /// Problems found in an encrypted vault's last scan: duplicates, orphans, cycles
