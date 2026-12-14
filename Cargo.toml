@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/vibemata-core", "apps/desktop"]
+# cargo-fuzz targets; built with nightly through `cargo fuzz`.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
