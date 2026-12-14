@@ -61,7 +61,8 @@ Every integer is little-endian. Exact byte layouts go in the encrypted-vault spe
 3. **Metadata block, fixed size (4 KiB):** encrypted with the file key under its own random nonce. It holds:
    - the kind (note, attachment, folder or settings);
    - the parent folder's ID and the name, at most 255 bytes of UTF-8;
-   - the content length before padding.
+   - the content length before padding;
+   - the content's STREAM nonce prefix. This ties the header to one version of the content: an old header combined with newer content does not decrypt.
 
    Because the block has a fixed size, a rename rewrites the first 4 KiB and leaves the content's bytes, and so Syncthing's blocks, unchanged.
 4. **Content:** split into segments of 64 KiB, each encrypted with the file key under the STREAM construction (as in `age`): a random nonce prefix for each write, a segment counter, and a flag on the last segment. Segments cannot be reordered, dropped or cut off without detection. A new nonce prefix is drawn whenever the content changes.
