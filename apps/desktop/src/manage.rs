@@ -15,11 +15,22 @@ use crate::Ui;
 use crate::sidebar::Item;
 
 impl Ui {
-    /// The row the rename, move and trash actions work on.
+    /// A hidden tree may still have a folder selected. Never act on that stale
+    /// selection when the user can only see the editor.
     fn target_item(&self) -> Option<Item> {
-        self.sidebar
-            .selected_item()
-            .or_else(|| self.state.borrow().open.as_ref().map(|open| Item::Note(open.path.clone())))
+        if self.layout.sidebar_visible()
+            && let Some(item) = self.sidebar.selected_item()
+        {
+            return Some(item);
+        }
+        self.state.borrow().open.as_ref().map(|open| Item::Note(open.path.clone()))
+    }
+
+    fn creation_folder(&self) -> FolderPath {
+        if self.layout.sidebar_visible() {
+            return self.sidebar.selected_folder();
+        }
+        self.state.borrow().open.as_ref().map(|open| open.path.folder()).unwrap_or_default()
     }
 
     /// Gives the loaded notes (shown, or with unsaved edits) the path `moved`
@@ -81,7 +92,7 @@ impl Ui {
             self.toast("Open a vault first.");
             return;
         }
-        let folder = self.sidebar.selected_folder();
+        let folder = self.creation_folder();
         let ui = Rc::clone(self);
         self.prompt_name("New Note", &location(&folder), "Untitled", 0.."Untitled".len(), "Create", move |name| {
             ui.create_note(&folder, &name);
@@ -110,7 +121,7 @@ impl Ui {
             self.toast("Open a vault first.");
             return;
         }
-        let parent = self.sidebar.selected_folder();
+        let parent = self.creation_folder();
         let ui = Rc::clone(self);
         let initial = "New Folder";
         self.prompt_name("New Folder", &location(&parent), initial, 0..initial.len(), "Create", move |name| {
@@ -127,6 +138,7 @@ impl Ui {
         match vault.create_folder(&folder) {
             Ok(()) => {
                 self.refresh_note_list();
+                self.set_sidebar_visible(true);
                 self.sidebar.select(&Item::Folder(folder));
             }
             Err(VaultError::Conflict(_)) => self.toast(&format!("“{folder}” already exists.")),
@@ -137,6 +149,7 @@ impl Ui {
     /// Starts renaming the selected row (or the open note) in the sidebar.
     pub(crate) fn start_rename(&self) {
         if let Some(item) = self.target_item() {
+            self.set_sidebar_visible(true);
             self.sidebar.start_rename(&item);
         }
     }

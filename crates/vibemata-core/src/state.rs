@@ -70,6 +70,8 @@ pub struct WindowState {
     pub maximized: bool,
     /// Width of the note list; 0 when unknown.
     pub sidebar_width: i32,
+    /// User preference on wide windows. Compact layouts always start closed.
+    pub sidebar_hidden: bool,
 }
 
 /// State of one vault on this device: `vaults/<vault key>/workspace.toml`.
@@ -300,6 +302,18 @@ mod tests {
     }
 
     #[test]
+    fn hiding_the_sidebar_keeps_its_width_between_launches() {
+        let dir = TempDir::new();
+        let path = dir.path().join("app.toml");
+        let mut app = AppState::default();
+        app.window.sidebar_width = 284;
+        app.window.sidebar_hidden = true;
+        save(&path, &app).unwrap();
+        let restored: AppState = load(&path).unwrap().unwrap();
+        assert_eq!(restored.window, app.window);
+    }
+
+    #[test]
     fn sealed_state_needs_its_key_and_reveals_no_paths() {
         use zeroize::Zeroizing;
 
@@ -325,6 +339,7 @@ mod tests {
         fs::write(&path, "future_key = 1\n[window]\nwidth = 800\n").unwrap();
         let state: AppState = load(&path).unwrap().unwrap();
         assert_eq!(state.window.width, 800);
+        assert!(!state.window.sidebar_hidden);
         assert!(state.recent_vaults.is_empty());
 
         fs::write(&path, "this is [not toml").unwrap();

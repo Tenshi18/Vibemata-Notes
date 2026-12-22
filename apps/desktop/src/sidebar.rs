@@ -49,6 +49,7 @@ struct Shared {
     /// Set while the selection is changed programmatically, so it opens nothing.
     suppress: Cell<bool>,
     on_open: RefCell<Option<OpenHandler>>,
+    on_activate: RefCell<Option<OpenHandler>>,
     on_rename: RefCell<Option<RenameHandler>>,
     on_move: RefCell<Option<MoveHandler>>,
     /// Right-click menus for a note, a folder, and the empty area. One popover
@@ -89,6 +90,7 @@ impl Sidebar {
             selection: selection.clone(),
             suppress: Cell::new(false),
             on_open: RefCell::default(),
+            on_activate: RefCell::default(),
             on_rename: RefCell::default(),
             on_move: RefCell::default(),
             menus: RefCell::default(),
@@ -124,18 +126,16 @@ impl Sidebar {
             if presses != 1 || picked.css_name() == "expander" || picked.ancestor(gtk::Entry::static_type()).is_some() {
                 return;
             }
-            if let Some(row) = row_of(&picked).filter(|row| row_key(row).is_some_and(|key| is_folder(&key))) {
-                row.set_expanded(!row.is_expanded());
+            if let Some(row) = row_of(&picked) {
+                shared.activate_row(&row);
             }
         });
         list_view.add_controller(toggle);
         let weak = Rc::downgrade(&shared);
         list_view.connect_activate(move |_, position| {
             let Some(shared) = weak.upgrade() else { return };
-            if let Some(row) = shared.selection.item(position).and_downcast::<gtk::TreeListRow>()
-                && row_key(&row).is_some_and(|key| is_folder(&key))
-            {
-                row.set_expanded(!row.is_expanded());
+            if let Some(row) = shared.selection.item(position).and_downcast::<gtk::TreeListRow>() {
+                shared.activate_row(&row);
             }
         });
         // Right-click: select the row (opening a note) and show its menu. On the
@@ -173,6 +173,12 @@ impl Sidebar {
     /// Called with the note the user selects in the tree.
     pub fn connect_open(&self, on_open: impl Fn(NotePath) + 'static) {
         self.shared.on_open.replace(Some(Rc::new(on_open)));
+    }
+
+    /// A primary click or Enter confirms the choice in a compact drawer.
+    /// Arrow navigation and right-click selection keep the drawer open.
+    pub fn connect_activate_note(&self, activate: impl Fn(NotePath) + 'static) {
+        self.shared.on_activate.replace(Some(Rc::new(activate)));
     }
 
     /// Called with a row and the name typed for it, when it differs.
@@ -305,6 +311,19 @@ impl Sidebar {
 }
 
 impl Shared {
+    fn activate_row(&self, row: &gtk::TreeListRow) {
+        match row_item(row) {
+            Some(Item::Folder(_)) => row.set_expanded(!row.is_expanded()),
+            Some(Item::Note(note)) => {
+                let activate = self.on_activate.borrow().clone();
+                if let Some(activate) = activate {
+                    activate(note);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn model(&self) -> Option<gtk::TreeListModel> {
         self.selection.model().and_downcast::<gtk::TreeListModel>()
     }

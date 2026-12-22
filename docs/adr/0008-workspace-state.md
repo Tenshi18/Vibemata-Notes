@@ -40,8 +40,10 @@ The Android app needs the same behaviour from the shared core.
   - positions for the 200 most recently used notes in each vault.
 - **No unsaved text is stored.** Recovering a crash belongs to the planned version history (Requirements §6).
 - **Window handling is portable:**
-  - Only the window's unmaximized size, whether it is maximized, and the sidebar width are stored. The size is a starting hint, which tiling and scrolling window managers override.
+  - The window state stores the unmaximized size, maximization, sidebar width and the user’s choice to hide the sidebar (`sidebar_hidden`, default false). The size is a starting hint, which tiling and scrolling window managers override.
   - The window position is never stored or restored: Wayland does not allow it, and it would fight tiling layouts on X11.
+  - At 700 scale-independent pixels or less, the note tree opens as a temporary overlay. Showing or hiding this drawer leaves the wide layout’s divider position and visibility unchanged. The threshold uses GTK’s text scaling and the window’s allocated width, independent of the desktop and display protocol.
+  - The header displays the current note name and unsaved status inside the app. The system window title remains at vault granularity. Locking clears the note title and tooltip.
   - Fullscreen is not stored.
 - **No GNOME-only mechanisms:** no GSettings, because it needs an installed, compiled schema, fits per-vault keys badly and does not exist on Android. GTK's portal-based file dialog falls back to its own dialog where no portal runs.
 - **Restoring a note's position:**
