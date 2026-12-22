@@ -1,4 +1,4 @@
-# Vibemata Notes: working notes for Claude
+# Vibemata Notes working instructions
 
 - Requirements: `pkm-requirements.md`. Decisions: `docs/adr/`. Vault spec: `docs/vault-format.md`. Update the ADRs and the spec when a decision changes.
 - Never commit, push, build, test or lint. Give the user the exact commands to run instead.
