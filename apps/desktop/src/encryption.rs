@@ -36,7 +36,7 @@ pub(super) struct Security {
 }
 
 impl Security {
-    pub fn new(header: &adw::HeaderBar) -> Self {
+    pub fn new(vault_menu: &gio::Menu) -> Self {
         let menu = gio::Menu::new();
         menu.append(Some("New Encrypted Vault…"), Some("win.encrypt-new"));
         menu.append(Some("Unlock Vault…"), Some("win.unlock"));
@@ -45,13 +45,7 @@ impl Security {
         menu.append(Some("Export Decrypted Copy…"), Some("win.export-decrypted"));
         menu.append(Some("Change Passphrase…"), Some("win.change-passphrase"));
         menu.append(Some("Forget Key on This Device"), Some("win.forget-key"));
-        header.pack_start(
-            &gtk::MenuButton::builder()
-                .icon_name("changes-prevent-symbolic")
-                .tooltip_text("Vault Encryption")
-                .menu_model(&menu)
-                .build(),
-        );
+        vault_menu.append_submenu(Some("Vault Encryption"), &menu);
         let this = Self {
             busy: Cell::default(),
             generation: Cell::default(),
@@ -202,6 +196,7 @@ impl Ui {
     pub(super) fn show_locked(&self, root: PathBuf) {
         let s = &self.security;
         s.locked.replace(Some(root));
+        self.layout.set_vault(None);
         let unlock = gtk::Button::builder()
             .label("Unlock Vault…")
             .action_name("win.unlock")

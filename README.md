@@ -24,6 +24,14 @@ cargo test -p vibemata-core
 cargo run -p vibemata-notes-desktop
 ```
 
+## Desktop workspace
+
+Use the vault name in the header to open another folder, return to a recent vault, or manage encryption. **Ctrl+O** opens the folder chooser. The **+** menu creates notes and folders. **Ctrl+P** jumps to a note. A dot next to the note name marks unsaved edits.
+
+**Ctrl+B** toggles the sidebar. On wide windows you can drag the divider, and the app remembers the width and visibility. In a narrow tile, the sidebar slides over the editor. Click a note or press Enter to return to writing. The workspace menu provides access to the vault, creation, search and source controls at narrow widths.
+
+Use the arrows beside Save to undo (**Ctrl+Z**) or redo (**Ctrl+Shift+Z** or **Ctrl+Y**) editor changes. In narrow windows, these actions are in the workspace menu. Each unsaved note retains its own history while you switch notes.
+
 ## Encrypted vaults on Linux
 
 In the header, open **Vault Encryption → New Encrypted Vault** and choose an empty local folder. Save the recovery key separately and verify it before creating the vault. Existing plaintext files and backups stay where they are. Losing both credentials can make the vault unrecoverable.

@@ -14,6 +14,7 @@ mod encryption;
 mod highlight;
 mod indexing;
 mod keyring;
+mod layout;
 mod manage;
 mod overlays;
 mod profile;
@@ -122,7 +123,7 @@ struct Ui {
     sidebar: Sidebar,
     editor: gtk::TextView,
     editor_scroll: gtk::ScrolledWindow,
-    paned: gtk::Paned,
+    layout: layout::Layout,
     cover: gtk::Picture,
     /// Shown while no note is open. Every note's buffer shares its tag table.
     blank: gtk::TextBuffer,
@@ -195,40 +196,11 @@ fn build_window(app: &adw::Application) {
     editor_pane.append(&banner);
     editor_pane.append(&editor_overlay);
 
-    let paned = gtk::Paned::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .start_child(&sidebar.widget)
-        .end_child(&editor_pane)
-        .resize_start_child(false)
-        .shrink_start_child(false)
-        .position(260)
-        .build();
-
-    let open_button = gtk::Button::builder()
-        .icon_name("folder-open-symbolic")
-        .tooltip_text("Open Vault")
-        .build();
-    let source_button = gtk::ToggleButton::builder()
-        .label("Source")
-        .tooltip_text("Show Markdown Source (Ctrl+E)")
-        .action_name("win.source-mode")
-        .build();
-    let save_button = gtk::Button::builder()
-        .icon_name("document-save-symbolic")
-        .tooltip_text("Save (Ctrl+S)")
-        .action_name("win.save")
-        .build();
-    let new_note_button = gtk::Button::builder()
-        .icon_name("document-new-symbolic")
-        .tooltip_text("New Note (Ctrl+N)")
-        .action_name("win.new-note")
-        .build();
-    let new_folder_button = gtk::Button::builder()
-        .icon_name("folder-new-symbolic")
-        .tooltip_text("New Folder")
-        .action_name("win.new-folder")
-        .build();
-    // Right-click menus of the sidebar; the header menu is the note menu.
+    let persistence = Persistence::load();
+    let saved_window = persistence.app().window;
+    let vault_menu = gio::Menu::new();
+    vault_menu.append(Some("Open Vault…"), Some("win.open-vault"));
+    let security = encryption::Security::new(&vault_menu);
     let menu = |sections: &[&[(&str, &str)]]| {
         let menu = gio::Menu::new();
         for section in sections {
@@ -247,37 +219,32 @@ fn build_window(app: &adw::Application) {
     let folder_menu =
         menu(&[&[("New Note Here", "win.new-note"), ("New Folder Here", "win.new-folder")], edit_items, trash_items]);
     let empty_menu = menu(&[&[("New Note", "win.new-note"), ("New Folder", "win.new-folder")]]);
-    let menu_button = gtk::MenuButton::builder()
-        .icon_name("open-menu-symbolic")
-        .tooltip_text("Note")
-        .menu_model(&note_menu)
-        .build();
     sidebar.set_context_menus(note_menu.upcast_ref(), folder_menu.upcast_ref(), empty_menu.upcast_ref());
-    let header = adw::HeaderBar::new();
-    header.pack_start(&open_button);
-    let security = encryption::Security::new(&header);
-    header.pack_start(&new_note_button);
-    header.pack_start(&new_folder_button);
-    header.pack_start(
-        &gtk::Button::builder()
-            .icon_name("system-search-symbolic")
-            .tooltip_text("Go to Note (Ctrl+P)")
-            .action_name("win.go-to-note")
-            .build(),
+    let layout = layout::Layout::new(
+        &sidebar.widget, &editor_pane, &vault_menu, &empty_menu, &note_menu, saved_window,
     );
-    header.pack_end(&menu_button);
-    header.pack_end(&save_button);
-    header.pack_end(&source_button);
-
     let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&paned));
+    let open = gtk::Button::builder()
+        .label("Open Vault…")
+        .action_name("win.open-vault")
+        .halign(gtk::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    let welcome = adw::StatusPage::builder()
+        .title("Open a Vault")
+        .description("Choose a local folder to start writing.")
+        .child(&open)
+        .build();
+    toasts.set_child(Some(&welcome));
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
+    toolbar.add_top_bar(&layout.header);
     toolbar.set_content(Some(&toasts));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Vibemata Notes")
+        .width_request(320)
+        .height_request(240)
         .default_width(1100)
         .default_height(720)
         .content(&toolbar)
@@ -312,16 +279,11 @@ fn build_window(app: &adw::Application) {
     app.set_accels_for_action("win.go-to-note", &["<Control>p"]);
 
     // Only a starting size: tiling and scrolling window managers decide it.
-    let persistence = Persistence::load();
-    let saved_window = persistence.app().window;
     if saved_window.width > 0 && saved_window.height > 0 {
         window.set_default_size(saved_window.width, saved_window.height);
     }
     if saved_window.maximized {
         window.maximize();
-    }
-    if saved_window.sidebar_width > 0 {
-        paned.set_position(saved_window.sidebar_width);
     }
     let last_vault = persistence.app().recent_vaults.first().cloned();
 
@@ -334,7 +296,7 @@ fn build_window(app: &adw::Application) {
         sidebar,
         editor,
         editor_scroll,
-        paned,
+        layout,
         cover,
         blank,
         highlighter,
@@ -354,6 +316,7 @@ fn build_window(app: &adw::Application) {
     });
 
     ui.setup_security(app);
+    ui.setup_layout(app);
     save_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| {
@@ -400,6 +363,14 @@ fn build_window(app: &adw::Application) {
     ui.sidebar.connect_open({
         let ui = Rc::clone(&ui);
         move |note| ui.select_note(note)
+    });
+    ui.sidebar.connect_activate_note({
+        let ui = Rc::clone(&ui);
+        move |note| {
+            if ui.layout.split.shows_sidebar() {
+                ui.open_note_focused(note);
+            }
+        }
     });
     new_note_action.connect_activate({
         let ui = Rc::clone(&ui);
@@ -453,10 +424,6 @@ fn build_window(app: &adw::Application) {
     banner.connect_button_clicked({
         let ui = Rc::clone(&ui);
         move |_| ui.show_conflict_dialog()
-    });
-    open_button.connect_clicked({
-        let ui = Rc::clone(&ui);
-        move |_| ui.choose_vault()
     });
     window.connect_close_request({
         let ui = Rc::clone(&ui);
@@ -516,6 +483,7 @@ impl Ui {
     /// while it is shown.
     fn new_buffer(self: &Rc<Self>) -> gtk::TextBuffer {
         let buffer = gtk::TextBuffer::new(Some(&self.blank.tag_table()));
+        buffer.set_enable_undo(true);
         let weak = Rc::downgrade(self);
         buffer.connect_changed(move |buffer| {
             if let Some(ui) = weak.upgrade()
@@ -543,9 +511,11 @@ impl Ui {
         buffer
     }
 
-    /// Shows which notes have unsaved edits: the Save action, the sidebar dots.
+    /// Reflect the current note and unsaved edits in both the header and sidebar.
     fn update_unsaved(&self) {
-        let shown_dirty = self.state.borrow().open.as_ref().is_some_and(OpenNote::is_dirty);
+        let shown = self.state.borrow().open.as_ref().map(|note| (note.path.clone(), note.buffer.clone()));
+        let shown_dirty = shown.as_ref().is_some_and(|(_, buffer)| buffer.is_modified());
+        self.layout.set_note(shown.as_ref().map(|(path, _)| path), shown_dirty);
         let unsaved = self.unsaved_notes();
         self.save_action.set_enabled(shown_dirty);
         self.sidebar.set_unsaved(&unsaved);
@@ -823,7 +793,7 @@ impl Ui {
         }
         let (width, height) = self.window.default_size();
         let maximized = self.window.is_maximized();
-        let sidebar_width = self.paned.position();
+        let (sidebar_width, sidebar_hidden) = self.layout.sidebar_state();
         let mut persistence = self.persistence.borrow_mut();
         let window = &mut persistence.app_mut().window;
         if !maximized {
@@ -832,6 +802,7 @@ impl Ui {
         }
         window.maximized = maximized;
         window.sidebar_width = sidebar_width;
+        window.sidebar_hidden = sidebar_hidden;
     }
 
     /// Records that the shown note's text now matches `version` on disk.
@@ -1114,7 +1085,9 @@ impl Ui {
         };
         drop(previous);
         self.security.opened(identity);
-        self.toasts.set_child(Some(&self.paned));
+        self.layout.set_vault(Some(&title));
+        self.refresh_recent_vaults();
+        self.toasts.set_child(Some(&self.layout.split));
         let drafts = self.security.drafts.take();
         let draft = drafts.first().map(|note| note.path.clone());
         self.state.borrow_mut().unsaved = drafts;
@@ -1401,6 +1374,7 @@ impl Ui {
     /// Shows `path` like [`Ui::select_note`] and puts the cursor in the editor
     /// once the note is shown.
     fn open_note_focused(self: &Rc<Self>, path: NotePath) {
+        self.layout.split.set_show_sidebar(false);
         let generation = self.load_generation.get();
         self.focus_when_shown.set(true);
         self.select_note(path.clone());
