@@ -148,6 +148,8 @@ Other plaintext that can reach the disk:
   - Syncthing's file versioning (`.stversions`) would keep old plaintext versions.
 - Before encrypting, the app explains that existing plaintext copies remain on every device that synced the old folder, in Syncthing versions and in backups, and that the user must delete them there. The old folder is never deleted automatically.
 - **Export** (Requirements §3): decrypted Markdown and original attachments go to a folder the user chooses, after a warning about plaintext exposure. Encryption stays on for the vault.
+- Desktop export uses the unlocked vault’s visible tree, including recovered paths and conflict copies. It requires a new folder outside encrypted vaults and explicit confirmation of the plaintext destination. The user can save pending edits before copying. A failed save stops export.
+- The core stages the copy under the selected parent with owner-only permissions and publishes it with an atomic no-replace rename. Unsupported filesystems fail without an overwrite fallback. Detected damage, concurrent changes, cancellation and locking stop the operation before publication. Cancellation is cooperative between files. Staging cleanup is attempted on failure. A crash can leave a hidden plaintext directory in the chosen location.
 - **Adding a device:** share the encrypted folder over Syncthing, then open it with the passphrase or recovery key. Nothing is transferred outside Syncthing.
 
 ### Recovery
@@ -180,9 +182,11 @@ The app shows this list to the user when encryption is turned on (Requirements �
 
 ## Implementation steps
 
-Each step is its own branch:
+Each step or substep has its own branch.
 1. `docs/encrypted-vault-format.md`, with test vectors, and the core's encryption module (objects, keys, STREAM), with fuzz targets for every parser of object headers and `keys.toml` (Requirements §1).
 2. The `Vault` storage backend (`EncryptedStore`), the object tree, conflicts, duplicates, orphans and cycles.
 3. Encrypted caches and state; plaintext copies of attachments in the runtime folder.
 4. Desktop: creating an encrypted vault, unlocking, locking, idle timeout, changing the passphrase, the recovery-key flow and remembering the key.
-5. `vibemata-recover` and decrypted export.
+5. Decrypted export and independent recovery
+   1. Desktop decrypted export.
+   2. Standalone `vibemata-recover`.
