@@ -32,6 +32,14 @@ Use **Ctrl+L** to lock. The optional five-minute idle lock lasts for the current
 
 With a running Secret Service provider, you can remember the key when unlocking. Someone with access to your unlocked system keyring can reopen the vault after restarting the app. **Forget Key on This Device** removes the entry for the current vault path. Changing the passphrase preserves the recovery key and remembered keys.
 
+### Export a decrypted copy
+
+Unlock the vault and choose **Vault Encryption → Export Decrypted Copy…**. Select a trusted local parent folder outside encrypted vaults, enter a new folder name, and confirm. If you have unsaved edits, **Save All and Export** saves them to the encrypted vault first. Cancelling the export after that point leaves the saved edits in place.
+
+The copy contains visible Markdown notes, attachments and folders. You can open it as a normal vault. The original stays encrypted. **Anyone with access to the copy can read it.** Avoid synced or shared destinations unless you intend to share plaintext. Locking the source does not lock an exported copy.
+
+Cancellation or a detected error removes the temporary copy. After a crash or power loss, check the selected parent for a hidden `.vibemata-export-*` folder containing unfinished plaintext.
+
 ### Support the development
 
 The whole project is vibecoded, and I pay $20 a month for Claude Pro to keep it going. If you find it useful, any support is really appreciated.

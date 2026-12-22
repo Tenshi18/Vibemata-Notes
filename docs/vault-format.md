@@ -7,6 +7,10 @@ Status: **Draft**. This document is the public specification required by Require
 - An ordinary folder can be a vault. A vault root cannot be inside a `.vibemata/` settings directory or an encrypted vault’s `objects/` directory, including either directory itself. No initialization is required, and opening a vault never modifies it (ADR-0002).
 - Multiple independent vaults are supported. Vaults never share state.
 
+### Decrypted copies
+
+Desktop export creates a new ordinary folder from the visible tree of an unlocked encrypted vault. It retains empty folders, file names and file bytes, including Markdown front matter, links and binary attachments. It uses the encrypted objects’ modification times where supported. The completion report flags unavailable timestamps and vault issues. Folder times, device state, keys and encrypted storage files are excluded. Export does not change the source encryption mode.
+
 ## 2. Files
 
 - **Notes** are files with the extension `.md` (case-insensitive) and contain UTF-8 text.

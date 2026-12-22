@@ -2,6 +2,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -29,6 +31,8 @@ pub(super) struct Security {
     change: gio::SimpleAction,
     forget: gio::SimpleAction,
     create: gio::SimpleAction,
+    export: gio::SimpleAction,
+    exporting: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl Security {
@@ -38,6 +42,7 @@ impl Security {
         menu.append(Some("Unlock Vault…"), Some("win.unlock"));
         menu.append(Some("Lock Vault"), Some("win.lock"));
         menu.append(Some("Lock After 5 Minutes Idle This Session"), Some("win.idle-lock"));
+        menu.append(Some("Export Decrypted Copy…"), Some("win.export-decrypted"));
         menu.append(Some("Change Passphrase…"), Some("win.change-passphrase"));
         menu.append(Some("Forget Key on This Device"), Some("win.forget-key"));
         header.pack_start(
@@ -60,6 +65,8 @@ impl Security {
             change: gio::SimpleAction::new("change-passphrase", None),
             forget: gio::SimpleAction::new("forget-key", None),
             create: gio::SimpleAction::new("encrypt-new", None),
+            export: gio::SimpleAction::new("export-decrypted", None),
+            exporting: RefCell::default(),
         };
         this.opened(None);
         this
@@ -78,7 +85,7 @@ impl Security {
         self.unlock.set_enabled(false);
         self.create.set_enabled(true);
         self.forget.set_enabled(false);
-        for action in [&self.lock, &self.change, &self.idle] {
+        for action in [&self.lock, &self.change, &self.idle, &self.export] {
             action.set_enabled(identity.is_some());
         }
     }
@@ -87,8 +94,9 @@ impl Security {
 impl Ui {
     pub(super) fn setup_security(self: &Rc<Self>, app: &adw::Application) {
         let s = &self.security;
-        let actions: [(&gio::SimpleAction, ActionHandler); 5] = [
+        let actions: [(&gio::SimpleAction, ActionHandler); 6] = [
             (&s.create, Self::choose_empty_folder),
+            (&s.export, Self::export_decrypted),
             (&s.lock, Self::lock_vault),
             (&s.unlock, Self::unlock_locked),
             (&s.change, Self::change_passphrase),
@@ -145,6 +153,9 @@ impl Ui {
         let s = &self.security;
         let root = self.state.borrow().vault.as_ref().filter(|v| v.is_encrypted()).map(|v| v.root().to_owned());
         let Some(root) = root else { return };
+        if let Some(active) = s.exporting.take() {
+            active.store(false, Ordering::Release);
+        }
         s.next_generation();
         let dialogs = self.window.dialogs();
         for index in (0..dialogs.n_items()).rev() {
@@ -182,7 +193,7 @@ impl Ui {
         for action in &self.item_actions {
             action.set_enabled(false);
         }
-        for action in [&s.lock, &s.change, &s.idle, &s.forget] {
+        for action in [&s.lock, &s.change, &s.idle, &s.forget, &s.export] {
             action.set_enabled(false);
         }
         self.show_locked(root);
@@ -460,6 +471,123 @@ impl Ui {
                     ui.toast("Could not remember the key. Unlock with your passphrase next time.");
                 }
             }
+            Ok(())
+        });
+    }
+
+    fn export_decrypted(self: &Rc<Self>) {
+        self.operation(async |ui| {
+            let generation = ui.security.generation.get();
+            let chooser = gtk::FileDialog::builder()
+                .title("Choose a Parent Folder for the Decrypted Copy")
+                .modal(true)
+                .build();
+            let parent = match chooser.select_folder_future(Some(&ui.window)).await {
+                Ok(folder) => folder.path().ok_or("Choose a local folder.")?,
+                Err(err) if err.matches(gtk::DialogError::Dismissed) => return Ok(()),
+                Err(err) => return Err(err.to_string()),
+            };
+            if generation != ui.security.generation.get() {
+                return Ok(());
+            }
+
+            let parent = Vault::export_parent(&parent).map_err(|e| e.to_string())?;
+            let dirty = !ui.unsaved_notes().is_empty();
+            let accept = if dirty { "Save All and Export" } else { "Export Decrypted Copy" };
+            let name = gtk::Entry::builder()
+                .text("Decrypted Notes")
+                .placeholder_text("New folder name")
+                .build();
+            let label = gtk::Label::builder().label("New folder name").xalign(0.0).build();
+            let error = gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["error"])
+                .accessible_role(gtk::AccessibleRole::Alert)
+                .build();
+            let dialog = prompt(
+                "Export Unencrypted Files?",
+                &format!(
+                    "Anyone with access to the copy can read your notes and attachments. A synced destination may upload them. The original vault stays encrypted.\n\nCreate a new folder in\n{}",
+                    parent.display()
+                ),
+                accept,
+                &[label.upcast_ref(), name.upcast_ref(), error.upcast_ref()],
+            );
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_response_appearance("ok", adw::ResponseAppearance::Destructive);
+            let weak = dialog.downgrade();
+            let folder = parent.clone();
+            let validate = move |entry: &gtk::Entry| {
+                if let Some(dialog) = weak.upgrade() {
+                    let result = Vault::export_destination(&folder, &entry.text());
+                    dialog.set_response_enabled("ok", result.is_ok());
+                    error.set_visible(result.is_err());
+                    if let Err(reason) = result {
+                        error.set_text(&reason.to_string());
+                    }
+                }
+            };
+            validate(&name);
+            name.connect_changed(validate);
+            if dialog.choose_future(Some(&ui.window)).await != "ok" || generation != ui.security.generation.get() {
+                return Ok(());
+            }
+            if dirty && !ui.save_where(|_| true) {
+                return Err("Export stopped. Resolve any save errors or conflicts first.".into());
+            }
+            let name = name.text().to_string();
+            let vault = ui.state.borrow().vault.clone().ok_or("Vault locked.")?;
+            let active = Arc::new(AtomicBool::new(true));
+            ui.security.exporting.replace(Some(Arc::clone(&active)));
+            let spinner = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).build();
+            let progress = adw::AlertDialog::builder()
+                .heading("Exporting Decrypted Copy…")
+                .extra_child(&spinner)
+                .close_response("cancel")
+                .build();
+            progress.add_response("cancel", "Cancel");
+            let cancel = Arc::clone(&active);
+            progress.connect_response(None, move |_, _| cancel.store(false, Ordering::Release));
+            progress.present(Some(&ui.window));
+            let running = Arc::clone(&active);
+            let result = worker(move || {
+                vault.export_decrypted(&parent, &name, || running.load(Ordering::Acquire)).map_err(|e| e.to_string())
+            })
+            .await;
+            ui.security.exporting.take();
+            if generation != ui.security.generation.get() {
+                ui.toast(match result {
+                    Ok(_) => "The decrypted copy finished before locking.",
+                    Err(_) => "Export interrupted by locking. Check the destination for any remaining plaintext.",
+                });
+                return Ok(());
+            }
+            if active.load(Ordering::Acquire) {
+                progress.force_close();
+            }
+            let report = result?;
+            let mut summary = format!(
+                "Files: {}\nFolders: {}\n\n{}",
+                report.files, report.folders, report.destination.display()
+            );
+            if report.issues > 0 {
+                summary.push_str(&format!(
+                    "\n\nVault issues: {}. Review recovered items and conflict copies. Only visible files were exported.",
+                    report.issues
+                ));
+            }
+            if report.missing_timestamps > 0 {
+                summary.push_str(&format!("\n\nModification times unavailable for {} files.", report.missing_timestamps));
+            }
+            let done = adw::AlertDialog::builder()
+                .heading("Decrypted Copy Saved")
+                .body(summary)
+                .body_use_markup(false)
+                .close_response("done")
+                .build();
+            done.add_response("done", "Done");
+            done.present(Some(&ui.window));
             Ok(())
         });
     }

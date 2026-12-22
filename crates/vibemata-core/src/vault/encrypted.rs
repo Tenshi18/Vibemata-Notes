@@ -704,6 +704,15 @@ impl EncryptedStore {
         Ok(changed)
     }
 
+    /// Detect concurrent edits even if the visible path and file size stay the same.
+    pub(super) fn export_revision(&self) -> Result<u64, VaultError> {
+        let state = self.refresh_and_save()?;
+        if state.view.issues.iter().any(|issue| matches!(issue, VaultIssue::Damaged { .. })) {
+            return Err(VaultError::Export("The vault contains damaged objects. A complete export is unavailable.".into()));
+        }
+        Ok(state.changes)
+    }
+
     pub(crate) fn scan(&self) -> Result<VaultTree, VaultError> {
         let state = self.refresh_and_save()?;
         let mut tree = VaultTree::default();
@@ -1393,6 +1402,113 @@ mod tests {
         drop(other_vault);
         let other_key = Vault::key_file(other.path()).unwrap().unlock_with_passphrase(PASSPHRASE).unwrap();
         assert!(load_tree_snapshot(&tree, &other_key.vault_keys().local_key()).is_none());
+    }
+
+    #[test]
+    fn decrypted_export_preserves_bytes_folders_and_file_times() {
+        let dir = TempDir::new();
+        let out = TempDir::new();
+        let vault = new_vault(&dir);
+        let text = "---\ntags: [travel]\n---\n![photo](../photo.png)\n";
+        vault.write_note(&note("notes/旅行.md"), text, None).unwrap();
+        vault.create_folder(&folder("empty")).unwrap();
+        let photo = Metadata { kind: ObjectKind::Attachment, parent: ObjectId::ROOT, name: "photo.png".into() };
+        put_object(&dir, &keys(&dir), id(8), photo, b"\x89PNG\0\xff");
+        let report = vault.export_decrypted(out.path(), "Copy", || true).unwrap();
+        assert_eq!((report.files, report.folders, report.issues, report.missing_timestamps), (2, 2, 0, 0));
+        let copy = Vault::open(&report.destination).unwrap();
+        assert_eq!(copy.read_note(&note("notes/旅行.md")).unwrap().text, text);
+        assert_eq!(copy.read_file(Path::new("photo.png")).unwrap(), b"\x89PNG\0\xff");
+        assert!(copy.root().join("empty").is_dir());
+        assert!(!copy.root().join(".vibemata").exists());
+        assert!(!copy.root().join("objects").exists());
+        let stamps = |v: &Vault| v.list_files(Path::new("")).unwrap().into_iter()
+            .map(|file| (file.path, file.stamp.modified_ns)).collect::<Vec<_>>();
+        assert_eq!(stamps(&vault), stamps(&copy));
+        assert!(matches!(Vault::open(dir.path()), Err(VaultError::Locked(_))));
+        assert_eq!(reopen(&dir).read_note(&note("notes/旅行.md")).unwrap().text, text);
+    }
+
+    #[test]
+    fn export_refuses_unsafe_or_existing_destinations() {
+        let dir = TempDir::new();
+        let out = TempDir::new();
+        let vault = new_vault(&dir);
+        let other = TempDir::new();
+        new_vault(&other);
+        fs::create_dir(other.path().join("sub")).unwrap();
+        for parent in [dir.path(), &other.path().join("sub")] {
+            assert!(vault.export_decrypted(parent, "Copy", || true).is_err());
+            assert!(!parent.join("Copy").exists());
+        }
+        let existing = out.path().join("Copy");
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep"), b"original").unwrap();
+        for name in ["Copy", "../escape", ".hidden", "a/b", ""] {
+            assert!(vault.export_decrypted(out.path(), name, || true).is_err());
+        }
+        assert_eq!(fs::read(existing.join("keep")).unwrap(), b"original");
+        let alias = out.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        assert!(vault.export_decrypted(&alias, "Copy", || true).is_err());
+    }
+
+    #[test]
+    fn export_cleans_up_on_cancellation_or_a_concurrent_edit() {
+        let dir = TempDir::new();
+        let out = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("one.md"), "one", None).unwrap();
+        vault.write_note(&note("two.md"), "two", None).unwrap();
+        let started = || fs::read_dir(out.path()).unwrap()
+            .any(|entry| entry.unwrap().path().join("one.md").exists());
+        assert!(vault.export_decrypted(out.path(), "Copy", || !started()).is_err());
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+
+        let changed = std::cell::Cell::new(false);
+        let result = vault.export_decrypted(out.path(), "Copy", || {
+            if started() && !changed.replace(true) {
+                vault.write_note(&note("third.md"), "new", None).unwrap();
+            }
+            true
+        });
+        assert!(changed.get());
+        assert!(result.is_err());
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn export_does_not_replace_a_folder_created_during_the_copy() {
+        let dir = TempDir::new();
+        let out = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("note.md"), "private", None).unwrap();
+        let copy = out.path().join("Copy");
+        let result = vault.export_decrypted(out.path(), "Copy", || {
+            if !copy.exists() && fs::read_dir(out.path()).unwrap().next().is_some() {
+                fs::create_dir(&copy).unwrap();
+            }
+            true
+        });
+        assert!(result.is_err());
+        assert!(fs::read_dir(copy).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn damaged_content_cannot_publish_a_partial_copy() {
+        let dir = TempDir::new();
+        let out = TempDir::new();
+        let vault = new_vault(&dir);
+        vault.write_note(&note("a.md"), "first", None).unwrap();
+        let metadata = Metadata { kind: ObjectKind::Note, parent: ObjectId::ROOT, name: "z.md".into() };
+        put_object(&dir, &keys(&dir), id(7), metadata, b"second");
+        let path = dir.path().join(id(7).relative_path());
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(path, bytes).unwrap();
+        assert!(vault.export_decrypted(out.path(), "Copy", || true).is_err());
+        assert!(fs::read_dir(out.path()).unwrap().next().is_none());
     }
 
     #[test]

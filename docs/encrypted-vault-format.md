@@ -250,6 +250,12 @@ A device keeps some data about an encrypted vault outside it: the index snapshot
   `<vault key>` is the vault folder's name plus a hash of its path. It reveals nothing that the vault folder itself does not.
 - **Contents after decryption** are the app's own serializations, which change between versions. A file that does not decrypt, or has an unknown version, is ignored and rebuilt.
 
+## Desktop plaintext export
+
+After unlocking, choose **Vault Encryption → Export Decrypted Copy…** and confirm a new folder in a trusted location. The export follows the [ordinary vault layout](vault-format.md#decrypted-copies) and uses the visible paths resolved by ADR-0012. It creates no key file and does not change the encrypted format. Detected damaged objects stop desktop export. This operation is intended for intact vaults.
+
+Plaintext staging directories named `.vibemata-export-*` exist only under the selected destination parent during normal export. After an interrupted process, inspect that location for unfinished copies. They are outside the protection of the encrypted vault.
+
 ## Open questions
 
 - Argon2id defaults are to be measured on a low-end Android device (ADR-0012).

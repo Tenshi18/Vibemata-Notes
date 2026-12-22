@@ -22,6 +22,9 @@ use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, Loc
 
 mod copies;
 mod encrypted;
+mod export;
+
+pub use export::ExportReport;
 
 pub use copies::PlaintextCopies;
 pub(crate) use encrypted::{EncryptedStore, OBJECTS as OBJECTS_DIR};
@@ -53,6 +56,8 @@ pub enum VaultError {
     Locked(PathBuf),
     /// The selection is inside encrypted storage. Carries the actual vault root.
     VaultInternal(PathBuf),
+    /// A decrypted copy could not be completed safely.
+    Export(String),
     /// The folder is a vault this version cannot open; the text says why.
     Unsupported(PathBuf, String),
     /// A new encrypted vault needs an empty folder.
@@ -74,6 +79,7 @@ impl fmt::Display for VaultError {
             Self::Watch(e) => write!(f, "cannot watch the vault for changes: {e}"),
             Self::Locked(p) => write!(f, "{} is an encrypted vault and must be unlocked", p.display()),
             Self::VaultInternal(root) => write!(f, "This folder is internal storage for the encrypted vault at {}. Choose the vault folder to open it or an empty folder outside it to create a vault.", root.display()),
+            Self::Export(reason) => f.write_str(reason),
             Self::Unsupported(p, reason) => write!(f, "{} cannot be opened: {reason}", p.display()),
             Self::NotEmpty(p) => write!(f, "{} is not empty; a new encrypted vault needs an empty folder", p.display()),
             Self::Crypto { path, source } => write!(f, "{}: {source}", path.display()),
