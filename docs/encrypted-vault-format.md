@@ -96,6 +96,8 @@ Readers refuse `memory_kib` above 2 097 152 (2 GiB), `iterations` above 64 and `
 
 A wrapped key that fails to decrypt means a wrong passphrase or recovery key, or a damaged `keys.toml`. Changing the passphrase rewrites the passphrase slot with a new salt and nonce. The recovery slot stays as it is.
 
+Clients verify the user's recovery copy before committing a new vault. On a passphrase change they recheck the original key file before atomic replacement and reject a detected concurrent change. Passphrase strength checks apply to new credentials only. Device keyring entries, idle timeout settings and lock-session identities are local to the client and add no fields to the synchronized format.
+
 ## 4. Objects
 
 ### 4.1 Object IDs

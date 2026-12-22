@@ -37,8 +37,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
-    Argon2Settings, CryptoError, ENCRYPTION_FORMAT, HEADER_LEN, KeyFile, LocalKey, MasterKey, Metadata, ObjectFileName,
-    ObjectHeader, ObjectId, ObjectKind, RecoveryKey, VaultKeys, seal_object,
+    CryptoError, ENCRYPTION_FORMAT, HEADER_LEN, NewKeys, LocalKey, MasterKey, Metadata, ObjectFileName,
+    ObjectHeader, ObjectId, ObjectKind, VaultKeys, seal_object,
 };
 
 use super::{
@@ -649,15 +649,15 @@ impl EncryptedStore {
         Ok(state)
     }
 
+    pub(crate) fn matches(&self, master: &MasterKey) -> bool {
+        self.keys.wrap_key() == master.vault_keys().wrap_key()
+    }
+
     pub(crate) fn local_key(&self) -> LocalKey {
         self.keys.local_key()
     }
 
-    pub(crate) fn create(
-        root: &Path,
-        passphrase: &str,
-        settings: Argon2Settings,
-    ) -> Result<(Self, RecoveryKey), VaultError> {
+    pub(crate) fn check_destination(root: &Path) -> Result<(), VaultError> {
         for entry in fs::read_dir(root).map_err(|e| io_error(root, e))? {
             let entry = entry.map_err(|e| io_error(root, e))?;
             let name = entry.file_name();
@@ -665,8 +665,12 @@ impl EncryptedStore {
                 return Err(VaultError::NotEmpty(root.to_path_buf()));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn create(root: &Path, new: &NewKeys) -> Result<Self, VaultError> {
+        Self::check_destination(root)?;
         let keys_path = root.join(KEYS_FILE);
-        let new = KeyFile::create(passphrase, settings).map_err(|source| crypto_error(&keys_path, source))?;
         for dir in [root.join(".vibemata"), root.join(OBJECTS)] {
             fs::create_dir(&dir).map_err(|e| io_error(&dir, e))?;
         }
@@ -674,7 +678,7 @@ impl EncryptedStore {
         // Written last: only a complete vault is marked as encrypted.
         let settings_text = format!("format_version = 1\nencryption = \"{ENCRYPTION_FORMAT}\"\n");
         atomic_write(&root.join(VAULT_FILE), settings_text.as_bytes(), None)?;
-        Ok((Self::unlock(root, &new.master_key, None)?, new.recovery_key))
+        Self::unlock(root, &new.master_key, None)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1000,6 +1004,8 @@ mod tests {
     use crate::test_util::TempDir;
     use crate::vault::{DiskState, Vault};
 
+    use crate::crypto::{Argon2Settings, KeyFile};
+
     /// Small Argon2id settings so that tests run quickly.
     const FAST: Argon2Settings = Argon2Settings { memory_kib: 64, iterations: 1, parallelism: 1 };
     const PASSPHRASE: &str = "a long test passphrase";
@@ -1057,6 +1063,58 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn changing_credentials_preserves_recovery_and_rejects_stale_or_unrelated_keys() {
+        let dir = TempDir::new();
+        let keys = KeyFile::create(PASSPHRASE, FAST).unwrap();
+        let vault = Vault::create_with_keys(dir.path(), &keys).unwrap();
+        let path = note("draft.md");
+        vault.write_note(&path, "text", None).unwrap();
+        let unrelated = KeyFile::create("another", FAST).unwrap();
+        assert!(vault.change_passphrase(&keys.key_file, &unrelated.master_key, "bad", FAST).is_err());
+        let restored = MasterKey::from_keyring(keys.master_key.for_keyring()).unwrap();
+        vault.change_passphrase(&keys.key_file, &restored, "new", FAST).unwrap();
+        assert!(matches!(
+            vault.change_passphrase(&keys.key_file, &restored, "stale", FAST),
+            Err(VaultError::Conflict(_))
+        ));
+        let updated = Vault::key_file(dir.path()).unwrap();
+        assert_eq!(updated.keyring_id(), keys.key_file.keyring_id());
+        assert!(updated.unlock_with_passphrase(PASSPHRASE).is_err());
+        let master = updated.unlock_with_passphrase("new").unwrap();
+        let recovered = updated.unlock_with_recovery_key(&keys.recovery_key).unwrap();
+        assert_eq!(master.session_id(), recovered.session_id());
+        let reopened = Vault::unlock(dir.path(), &recovered).unwrap();
+        assert_eq!(reopened.read_note(&path).unwrap().text, "text");
+    }
+
+    #[test]
+    fn internal_folders_cannot_be_opened_or_initialized_as_vaults() {
+        let dir = TempDir::new();
+        let keys = KeyFile::create(PASSPHRASE, FAST).unwrap();
+        let vault = Vault::create_with_keys(dir.path(), &keys).unwrap();
+        let objects = vault.root().join(OBJECTS);
+        let shard = objects.join("ab");
+        fs::create_dir(&shard).unwrap();
+        for path in [&objects, &shard, &vault.root().join(".vibemata")] {
+            assert!(matches!(Vault::open(path), Err(VaultError::VaultInternal(root)) if root == vault.root()));
+            assert!(matches!(Vault::check_encrypted_destination(path), Err(VaultError::VaultInternal(_))));
+            assert!(matches!(Vault::create_with_keys(path, &keys), Err(VaultError::VaultInternal(_))));
+        }
+        assert!(fs::read_dir(&shard).unwrap().next().is_none());
+
+        let plain = TempDir::new();
+        let ordinary = plain.path().join(OBJECTS);
+        fs::create_dir(&ordinary).unwrap();
+        assert!(!Vault::open(&ordinary).unwrap().is_encrypted());
+        #[cfg(unix)]
+        {
+            let alias = plain.path().join("alias");
+            std::os::unix::fs::symlink(&shard, &alias).unwrap();
+            assert!(matches!(Vault::open(alias), Err(VaultError::VaultInternal(_))));
+        }
     }
 
     #[test]

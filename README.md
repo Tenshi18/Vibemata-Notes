@@ -24,6 +24,14 @@ cargo test -p vibemata-core
 cargo run -p vibemata-notes-desktop
 ```
 
+## Encrypted vaults on Linux
+
+In the header, open **Vault Encryption → New Encrypted Vault** and choose an empty local folder. Save the recovery key separately and verify it before creating the vault. Existing plaintext files and backups stay where they are. Losing both credentials can make the vault unrecoverable.
+
+Use **Ctrl+L** to lock. The optional five-minute idle lock lasts for the current app session. Unsaved edits stay in memory while locked and require unlocking before you close or switch vaults.
+
+With a running Secret Service provider, you can remember the key when unlocking. Someone with access to your unlocked system keyring can reopen the vault after restarting the app. **Forget Key on This Device** removes the entry for the current vault path. Changing the passphrase preserves the recovery key and remembered keys.
+
 ### Support the development
 
 The whole project is vibecoded, and I pay $20 a month for Claude Pro to keep it going. If you find it useful, any support is really appreciated.

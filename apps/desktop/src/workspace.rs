@@ -62,6 +62,10 @@ impl Persistence {
         workspace
     }
 
+    pub fn close_vault(&mut self) {
+        self.workspace = None;
+    }
+
     pub fn workspace_mut(&mut self) -> Option<&mut WorkspaceState> {
         self.workspace.as_mut().map(|(_, workspace, _)| workspace)
     }
@@ -100,7 +104,7 @@ pub fn index_snapshot_path(vault_root: &Path, encrypted: bool) -> Option<PathBuf
 }
 
 /// `$XDG_CACHE_HOME/vibemata/<vault key>`.
-fn cache_dir(vault_root: &Path) -> Option<PathBuf> {
+pub(crate) fn cache_dir(vault_root: &Path) -> Option<PathBuf> {
     Some(xdg_dir("XDG_CACHE_HOME", ".cache")?.join(state::vault_key(vault_root)))
 }
 

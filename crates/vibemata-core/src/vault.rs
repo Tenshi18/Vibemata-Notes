@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, LocalKey, MasterKey, RecoveryKey};
+use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, LocalKey, MasterKey, NewKeys, RecoveryKey};
 
 mod copies;
 mod encrypted;
@@ -51,6 +51,8 @@ pub enum VaultError {
     Watch(notify::Error),
     /// The folder is an encrypted vault: open it with [`Vault::unlock`].
     Locked(PathBuf),
+    /// The selection is inside encrypted storage. Carries the actual vault root.
+    VaultInternal(PathBuf),
     /// The folder is a vault this version cannot open; the text says why.
     Unsupported(PathBuf, String),
     /// A new encrypted vault needs an empty folder.
@@ -71,6 +73,7 @@ impl fmt::Display for VaultError {
             Self::Conflict(p) => write!(f, "{} changed on disk since it was read", p.display()),
             Self::Watch(e) => write!(f, "cannot watch the vault for changes: {e}"),
             Self::Locked(p) => write!(f, "{} is an encrypted vault and must be unlocked", p.display()),
+            Self::VaultInternal(root) => write!(f, "This folder is internal storage for the encrypted vault at {}. Choose the vault folder to open it or an empty folder outside it to create a vault.", root.display()),
             Self::Unsupported(p, reason) => write!(f, "{} cannot be opened: {reason}", p.display()),
             Self::NotEmpty(p) => write!(f, "{} is not empty; a new encrypted vault needs an empty folder", p.display()),
             Self::Crypto { path, source } => write!(f, "{}: {source}", path.display()),
@@ -376,6 +379,12 @@ impl Vault {
         Ok(Self { root, encrypted: Some(Arc::new(store)) })
     }
 
+    /// Check the destination before prompting for credentials. Creation repeats
+    /// the checks in case the folder changed while the user was answering.
+    pub fn check_encrypted_destination(root: impl AsRef<Path>) -> Result<(), VaultError> {
+        EncryptedStore::check_destination(&canonical_folder(root.as_ref())?)
+    }
+
     /// Makes `root`, an empty folder, a new encrypted vault. Hidden entries such as
     /// Syncthing's `.stfolder` may already be there. Returns the vault, unlocked, and
     /// the recovery key, which must be shown to the user: it is not stored anywhere.
@@ -385,8 +394,39 @@ impl Vault {
         settings: Argon2Settings,
     ) -> Result<(Self, RecoveryKey), VaultError> {
         let root = canonical_folder(root.as_ref())?;
-        let (store, recovery_key) = EncryptedStore::create(&root, passphrase, settings)?;
-        Ok((Self { root, encrypted: Some(Arc::new(store)) }, recovery_key))
+        let keys = KeyFile::create(passphrase, settings)
+            .map_err(|source| VaultError::Crypto { path: root.join(KEYS_FILE), source })?;
+        Ok((Self::create_with_keys(root, &keys)?, keys.recovery_key))
+    }
+
+    /// Commit only after the client has verified the user's recovery copy.
+    pub fn create_with_keys(root: impl AsRef<Path>, keys: &NewKeys) -> Result<Self, VaultError> {
+        let root = canonical_folder(root.as_ref())?;
+        let store = EncryptedStore::create(&root, keys)?;
+        Ok(Self { root, encrypted: Some(Arc::new(store)) })
+    }
+
+    /// Refuse to overwrite a synced change made during passphrase derivation.
+    pub fn change_passphrase(
+        &self,
+        expected: &KeyFile,
+        master: &MasterKey,
+        passphrase: &str,
+        settings: Argon2Settings,
+    ) -> Result<(), VaultError> {
+        let path = self.root.join(KEYS_FILE);
+        let Some(store) = &self.encrypted else {
+            return Err(VaultError::Unsupported(self.root.clone(), "unencrypted vault".into()));
+        };
+        if !store.matches(master) {
+            return Err(VaultError::Crypto { path, source: CryptoError::WrongKey });
+        }
+        let updated = expected.change_passphrase(master, passphrase, settings)
+            .map_err(|source| VaultError::Crypto { path: path.clone(), source })?;
+        if Self::key_file(&self.root)? != *expected {
+            return Err(VaultError::Conflict(path));
+        }
+        atomic_write(&path, updated.to_toml().as_bytes(), None)
     }
 
     pub fn root(&self) -> &Path {
@@ -782,6 +822,18 @@ fn canonical_folder(root: &Path) -> Result<PathBuf, VaultError> {
     let root = fs::canonicalize(root).map_err(|e| io_error(root, e))?;
     if !root.is_dir() {
         return Err(VaultError::NotADirectory(root));
+    }
+    // Check the resolved path, including shard directories and selections made
+    // through symlinks. An ordinary folder named "objects" is still valid.
+    for folder in root.ancestors() {
+        let Some(parent) = folder.parent() else { continue };
+        let metadata = folder.ends_with(".vibemata");
+        if (metadata || folder.ends_with(OBJECTS_DIR)) && is_encrypted_vault(parent)? {
+            return Err(VaultError::VaultInternal(parent.to_owned()));
+        }
+        if metadata {
+            return Err(VaultError::Unsupported(root.clone(), "choose a folder outside .vibemata settings".into()));
+        }
     }
     Ok(root)
 }

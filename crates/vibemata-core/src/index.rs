@@ -108,9 +108,21 @@ impl VaultIndex {
     /// Indexes the whole vault. Notes whose stamp is unchanged in `previous`
     /// (an index of the same vault, or empty) are taken from it without reading.
     pub fn build(vault: &Vault, previous: VaultIndex) -> Result<Self, VaultError> {
-        let mut index = previous;
-        index.refresh(vault, Path::new(""))?;
-        Ok(index)
+        Self::build_while(vault, previous, || true).map(|result| result.expect("uncancelled build"))
+    }
+
+    /// Stop between files when a client locks or switches vaults. Never publish
+    /// a partial index or write it to the cache.
+    pub fn build_while(
+        vault: &Vault,
+        mut index: VaultIndex,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Self>, VaultError> {
+        if !active() || !index.refresh_entries(vault, Path::new(""), active)? {
+            return Ok(None);
+        }
+        index.lookup = Lookup::new(&index);
+        Ok(Some(index))
     }
 
     /// Brings the entries at or below each of `changed` (vault-relative files or
@@ -125,7 +137,7 @@ impl VaultIndex {
         // Each path once; a path inside another changed folder is covered by it.
         changed.dedup_by(|inner, outer| inner.starts_with(&**outer));
         for path in changed {
-            self.refresh_entries(vault, path)?;
+            self.refresh_entries(vault, path, || true)?;
         }
         self.lookup = Lookup::new(self);
         Ok(())
@@ -333,16 +345,9 @@ impl VaultIndex {
         found
     }
 
-    /// Re-reads everything at or below `under`, then rebuilds the lookup tables.
-    fn refresh(&mut self, vault: &Vault, under: &Path) -> Result<(), VaultError> {
-        self.refresh_entries(vault, under)?;
-        self.lookup = Lookup::new(self);
-        Ok(())
-    }
-
     /// Replaces the entries at or below `under` with what is on disk now,
     /// keeping notes whose stamp is unchanged without reading them.
-    fn refresh_entries(&mut self, vault: &Vault, under: &Path) -> Result<(), VaultError> {
+    fn refresh_entries(&mut self, vault: &Vault, under: &Path, active: impl Fn() -> bool) -> Result<bool, VaultError> {
         let inside = |path: &Path| path.starts_with(under);
         let (mut kept_notes, notes) = std::mem::take(&mut self.notes)
             .into_iter()
@@ -350,6 +355,9 @@ impl VaultIndex {
         self.notes = notes;
         self.attachments.retain(|path, _| !inside(path));
         for file in vault.list_files(under)? {
+            if !active() {
+                return Ok(false);
+            }
             let Ok(path) = NotePath::new(&file.path) else {
                 self.attachments.insert(file.path, file.stamp);
                 continue;
@@ -365,7 +373,7 @@ impl VaultIndex {
             };
             self.notes.insert(path, note);
         }
-        Ok(())
+        Ok(active())
     }
 }
 
@@ -677,6 +685,17 @@ mod tests {
 
     fn to_note(path: &str) -> Resolution {
         Resolution::Note { path: note(path), subpath: Subpath::None }
+    }
+
+    #[test]
+    fn cancelled_build_does_not_publish_a_partial_index() {
+        let (_dir, vault) = vault_with(&[("a.md", "one"), ("b.md", "two")]);
+        let calls = std::cell::Cell::new(0);
+        let result = VaultIndex::build_while(&vault, VaultIndex::default(), || {
+            calls.set(calls.get() + 1);
+            calls.get() <= 2
+        }).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]
