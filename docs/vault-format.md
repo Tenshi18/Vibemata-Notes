@@ -6,6 +6,7 @@ Status: **Draft**. This document is the public specification required by Require
 
 - An ordinary folder can be a vault. A vault root cannot be inside a `.vibemata/` settings directory or an encrypted vault’s `objects/` directory, including either directory itself. No initialization is required, and opening a vault never modifies it (ADR-0002).
 - Multiple independent vaults are supported. Vaults never share state.
+- The sidebar reflects the vault’s logical folder hierarchy. Expanding a folder during a drag changes only the view. A completed move changes the path without rewriting links (ADR-0009).
 
 ### Decrypted copies
 

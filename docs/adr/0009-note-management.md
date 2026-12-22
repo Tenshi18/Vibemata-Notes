@@ -29,7 +29,7 @@ Users must be able to create, rename, move and delete notes and folders from the
   - `FolderPath::note` adds `.md` unless the name already ends in `.md`.
 - **Renaming** happens in place in the tree: F2 or Rename turns the row's name into an entry with the name selected. Enter or moving the focus away renames; Escape cancels.
   - A note keeps its extension unless the new name ends in `.md`.
-- **Moving:** drag a row onto a folder, onto a note to move it into that note's folder, or onto the empty area for the top folder. The target is highlighted. Move to… opens a folder picker that can be searched, for keyboard use.
+- **Moving:** drag a row onto a folder, onto a note to move it into that note's folder, or onto the empty area for the top folder. The sidebar accepts drags from its own tree. The preview names the destination folder and highlights it when visible. It rejects moves to the current parent or into the dragged folder’s own subtree. Hovering over a valid collapsed destination for 650 ms expands it. Move to… opens a folder picker that can be searched, for keyboard use.
 - **Notes are moved without overwriting.** `Vault::rename_note` creates a hard link at the new path, which fails atomically if that path exists, then removes the old one.
   - On file systems without hard links, it checks and then renames, which leaves a short window for a race.
   - If a case-insensitive file system finds the source itself at the target (`a.md` → `A.md`), it renames in place.
@@ -47,4 +47,3 @@ Users must be able to create, rename, move and delete notes and folders from the
 
 - Deleted notes are recovered with the desktop's trash tools, like any other file. This settles the trash part of ADR-0002's open question for now. Trash on one device cannot restore a deletion made on another device; that remains for the version-history design.
 - Renaming or moving a note, or a folder holding notes, breaks links to them until link maintenance exists.
-- Dragging onto a collapsed folder does not expand it yet; expand the folder first or use Move to….

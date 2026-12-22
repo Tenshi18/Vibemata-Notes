@@ -30,6 +30,8 @@ Use the vault name in the header to open another folder, return to a recent vaul
 
 **Ctrl+B** toggles the sidebar. On wide windows you can drag the divider, and the app remembers the width and visibility. In a narrow tile, the sidebar slides over the editor. Click a note or press Enter to return to writing. The workspace menu provides access to the vault, creation, search and source controls at narrow widths.
 
+Drag a note or folder onto a folder to move it. Pause over a collapsed folder to expand it. The sidebar previews the destination before you drop. Dropping on a note uses its parent folder, and dropping on empty space moves the item to the vault root. You can also use **Move to…** from the context menu.
+
 Use the arrows beside Save to undo (**Ctrl+Z**) or redo (**Ctrl+Shift+Z** or **Ctrl+Y**) editor changes. In narrow windows, these actions are in the workspace menu. Each unsaved note retains its own history while you switch notes.
 
 ## Encrypted vaults on Linux
