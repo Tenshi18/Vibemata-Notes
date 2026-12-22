@@ -1,10 +1,10 @@
 # Vault format (draft)
 
-Status: **Draft**. This document is the public specification required by Requirements §3. Both clients must follow it exactly. Encrypted vaults will be specified in a separate document, `docs/encrypted-vault-format.md` (ADR-0012).
+Status: **Draft**. This document is the public specification required by Requirements §3. Both clients must follow it exactly. Encrypted vaults are specified in [the encrypted vault format](encrypted-vault-format.md) (ADR-0012).
 
 ## 1. Vault
 
-- Any folder the user chooses can be a vault. No initialization is required, and opening a vault never modifies it (ADR-0002).
+- An ordinary folder can be a vault. A vault root cannot be inside a `.vibemata/` settings directory or an encrypted vault’s `objects/` directory, including either directory itself. No initialization is required, and opening a vault never modifies it (ADR-0002).
 - Multiple independent vaults are supported. Vaults never share state.
 
 ## 2. Files

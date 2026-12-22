@@ -47,6 +47,25 @@ fn hkdf_expand(ikm: &[u8; KEY_LEN], info: &[u8]) -> Zeroizing<[u8; KEY_LEN]> {
 pub struct MasterKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl MasterKey {
+    /// For an OS credential store only. Never persist these bytes in app state.
+    pub fn for_keyring(&self) -> &[u8] {
+        &self.0[..]
+    }
+
+    pub fn from_keyring(bytes: &[u8]) -> Option<Self> {
+        let mut key = Zeroizing::new([0; KEY_LEN]);
+        if bytes.len() != KEY_LEN {
+            return None;
+        }
+        key.copy_from_slice(bytes);
+        Some(Self(key))
+    }
+
+    /// Bind in-memory drafts to the same master key across a lock.
+    pub fn session_id(&self) -> [u8; 32] {
+        *hkdf_expand(&self.0, b"vmn-e2ee-1 session identity")
+    }
+
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Self(Zeroizing::new(bytes))
@@ -228,6 +247,17 @@ pub struct NewKeys {
 }
 
 impl KeyFile {
+    /// Stable across passphrase changes. Identifies the public recovery slot.
+    pub fn keyring_id(&self) -> String {
+        use sha2::Digest;
+        HEXLOWER.encode(&Sha256::digest(self.recovery.sealed))
+    }
+
+    pub fn strong_passphrase(text: &str) -> bool {
+        let normalized = Zeroizing::new(text.nfc().collect::<String>());
+        zxcvbn::zxcvbn(&normalized, &[]).score() == zxcvbn::Score::Four
+    }
+
     /// A new master key and recovery key, with the master key wrapped by both.
     pub fn create(passphrase: &str, settings: Argon2Settings) -> Result<NewKeys, CryptoError> {
         Self::create_with(passphrase, settings, &mut OsRandom)
@@ -409,6 +439,14 @@ mod tests {
         assert!(matches!(new.key_file.unlock_with_passphrase("another"), Err(CryptoError::WrongKey)));
         let other = RecoveryKey(Zeroizing::new([9; KEY_LEN]));
         assert!(matches!(new.key_file.unlock_with_recovery_key(&other), Err(CryptoError::WrongKey)));
+    }
+
+    #[test]
+    fn new_credentials_reject_common_passwords_and_malformed_device_keys() {
+        assert!(!KeyFile::strong_passphrase("password123"));
+        assert!(!KeyFile::strong_passphrase(""));
+        assert!(MasterKey::from_keyring(&[0; KEY_LEN - 1]).is_none());
+        assert!(MasterKey::from_keyring(&[0; KEY_LEN + 1]).is_none());
     }
 
     #[test]

@@ -10,8 +10,10 @@
 //! the next launch (ADR-0008).
 
 mod conflict;
+mod encryption;
 mod highlight;
 mod indexing;
+mod keyring;
 mod manage;
 mod overlays;
 mod profile;
@@ -115,6 +117,7 @@ struct AppState {
 
 /// Widgets plus state. Held by signal closures for the lifetime of the single window.
 struct Ui {
+    security: encryption::Security,
     window: adw::ApplicationWindow,
     sidebar: Sidebar,
     editor: gtk::TextView,
@@ -130,6 +133,7 @@ struct Ui {
     reparse_pending: Cell<bool>,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
+    notifications: RefCell<Vec<glib::WeakRef<adw::Toast>>>,
     save_action: gio::SimpleAction,
     source_action: gio::SimpleAction,
     /// Rename, move and trash: enabled while a vault is open.
@@ -251,6 +255,7 @@ fn build_window(app: &adw::Application) {
     sidebar.set_context_menus(note_menu.upcast_ref(), folder_menu.upcast_ref(), empty_menu.upcast_ref());
     let header = adw::HeaderBar::new();
     header.pack_start(&open_button);
+    let security = encryption::Security::new(&header);
     header.pack_start(&new_note_button);
     header.pack_start(&new_folder_button);
     header.pack_start(
@@ -324,6 +329,7 @@ fn build_window(app: &adw::Application) {
     let highlighter = Highlighter::new(&editor, style_manager.is_dark(), true);
 
     let ui = Rc::new(Ui {
+        security,
         window: window.clone(),
         sidebar,
         editor,
@@ -336,6 +342,7 @@ fn build_window(app: &adw::Application) {
         reparse_pending: Cell::new(false),
         banner: banner.clone(),
         toasts,
+        notifications: RefCell::default(),
         save_action: save_action.clone(),
         source_action: source_action.clone(),
         item_actions: item_actions.clone(),
@@ -346,6 +353,7 @@ fn build_window(app: &adw::Application) {
         state: RefCell::default(),
     });
 
+    ui.setup_security(app);
     save_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| {
@@ -464,8 +472,16 @@ fn build_window(app: &adw::Application) {
 
 impl Ui {
     fn toast(&self, message: &str) {
-        self.toasts
-            .add_toast(adw::Toast::builder().title(message).use_markup(false).build());
+        self.notify(adw::Toast::builder().title(message).use_markup(false).build());
+    }
+
+    fn notify(&self, toast: adw::Toast) {
+        {
+            let mut active = self.notifications.borrow_mut();
+            active.retain(|item| item.upgrade().is_some());
+            active.push(toast.downgrade());
+        }
+        self.toasts.add_toast(toast);
     }
 
     /// The buffer shown in the editor: the open note's, or the blank one.
@@ -963,6 +979,10 @@ impl Ui {
     }
 
     fn close_requested(self: &Rc<Self>) -> glib::Propagation {
+        if self.security.busy.get() || self.has_locked_drafts() {
+            self.toast("Finish the vault operation or unlock to review unsaved notes before closing.");
+            return glib::Propagation::Stop;
+        }
         if !self.state.borrow().close_confirmed && !self.unsaved_notes().is_empty() {
             let ui = Rc::clone(self);
             self.confirm_unsaved("Save Changes Before Closing?", move || {
@@ -977,6 +997,13 @@ impl Ui {
     }
 
     fn choose_vault(self: &Rc<Self>) {
+        if self.has_locked_drafts() {
+            self.unlock_locked();
+            return;
+        }
+        if self.security.busy.get() {
+            return;
+        }
         let dialog = gtk::FileDialog::builder()
             .title("Open Vault Folder")
             .modal(true)
@@ -985,12 +1012,7 @@ impl Ui {
         glib::spawn_future_local(async move {
             match dialog.select_folder_future(Some(&ui.window)).await {
                 Ok(folder) => match folder.path() {
-                    Some(path) => {
-                        let next = Rc::clone(&ui);
-                        ui.confirm_unsaved("Save Changes Before Opening Another Vault?", move || {
-                            next.load_vault(&path);
-                        });
-                    }
+                    Some(path) => ui.load_vault(&path),
                     None => ui.toast("Only local folders can be opened as vaults."),
                 },
                 Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
@@ -1000,14 +1022,55 @@ impl Ui {
     }
 
     fn load_vault(self: &Rc<Self>, path: &Path) {
-        let vault = match Vault::open(path) {
-            Ok(vault) => vault,
-            Err(err) => {
-                self.toast(&format!("Could not open vault: {err}"));
-                return;
+        // Resolve a mistaken selection before asking the user to discard edits.
+        let ui = Rc::clone(self);
+        match Vault::is_encrypted_folder(path) {
+            Err(VaultError::VaultInternal(root)) => {
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Open the Encrypted Vault?")
+                    .body(format!(
+                        "The selected folder stores internal vault files. Open the vault containing it instead?\n\n{}",
+                        root.display()
+                    ))
+                    .body_use_markup(false)
+                    .close_response("cancel")
+                    .default_response("open")
+                    .build();
+                dialog.add_responses(&[("cancel", "Cancel"), ("open", "Open Vault")]);
+                dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
+                dialog.connect_response(Some("open"), move |_, _| ui.load_vault(&root));
+                dialog.present(Some(&self.window));
             }
-        };
-        // Start watching before listing, so no change in between is missed.
+            Err(err) => self.toast(&format!("Could not open vault: {err}")),
+            Ok(_) => {
+                let path = path.to_owned();
+                self.confirm_unsaved("Save Changes Before Opening Another Vault?", move || {
+                    ui.open_selected_vault(&path);
+                });
+            }
+        }
+    }
+
+    fn open_selected_vault(self: &Rc<Self>, path: &Path) {
+        match Vault::open(path) {
+            Ok(vault) => self.attach_vault(vault, None),
+            Err(VaultError::Locked(root)) => {
+                let relock = self.security.identity.get().is_some() && self.security.locked.borrow().as_ref() == Some(&root);
+                if self.state.borrow().vault.is_none() && !self.has_locked_drafts() {
+                    self.show_locked(root.clone());
+                }
+                self.authenticate(root, relock);
+            }
+            Err(err) => self.toast(&format!("Could not open vault: {err}")),
+        }
+    }
+
+    fn attach_vault(self: &Rc<Self>, vault: Vault, identity: Option<[u8; 32]>) {
+        if self.has_locked_drafts() && self.security.identity.get() != identity {
+            self.toast("Unlock the original vault to recover your edits.");
+            return;
+        }
+        // Subscribe before scanning so no changes are missed.
         let (sender, receiver) = async_channel::unbounded();
         let watcher = match VaultWatcher::start(&vault, move |changes| {
             let _ = sender.send_blocking(changes);
@@ -1025,6 +1088,8 @@ impl Ui {
                 return;
             }
         };
+        let issues = vault.issues().len();
+        let generation = self.security.next_generation();
         let title = vault
             .root()
             .file_name()
@@ -1048,9 +1113,16 @@ impl Ui {
             (state.open.take(), std::mem::take(&mut state.unsaved))
         };
         drop(previous);
+        self.security.opened(identity);
+        self.toasts.set_child(Some(&self.paned));
+        let drafts = self.security.drafts.take();
+        let draft = drafts.first().map(|note| note.path.clone());
+        self.state.borrow_mut().unsaved = drafts;
         self.index_new_vault();
         self.show_blank();
-        if tree.notes.is_empty() {
+        if issues > 0 {
+            self.toast(&format!("Vault opened with {issues} issue(s). Some items may be missing or recovered."));
+        } else if tree.notes.is_empty() {
             self.toast("This folder contains no Markdown notes yet. Create one with Ctrl+N.");
         }
         self.set_tree(tree);
@@ -1065,15 +1137,24 @@ impl Ui {
         let open_note = open_note
             .and_then(|note| NotePath::new(note).ok())
             .filter(|note| self.state.borrow().tree.notes.contains(note));
-        if let Some(note) = open_note {
+        let restored_edits = draft.is_some();
+        if let Some(note) = draft.or(open_note) {
             self.open_note_focused(note);
         }
         self.persistence.borrow().save();
+
+        self.update_unsaved();
+        if restored_edits {
+            self.check_open_note();
+        }
 
         // Ends when the watcher is dropped (e.g. another vault is opened).
         let ui = Rc::clone(self);
         glib::spawn_future_local(async move {
             while let Ok(changes) = receiver.recv().await {
+                if ui.security.generation.get() != generation {
+                    break;
+                }
                 ui.on_vault_changed(&changes);
             }
         });
@@ -1286,7 +1367,7 @@ impl Ui {
         let text = self.editor_text();
         self.close_open_note();
         self.state.borrow_mut().vanished = Some((path.clone(), text));
-        self.toasts.add_toast(
+        self.notify(
             adw::Toast::builder()
                 .title(format!("“{path}” was deleted or moved on disk."))
                 .use_markup(false)

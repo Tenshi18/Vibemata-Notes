@@ -85,7 +85,17 @@ Every integer is little-endian. Exact byte layouts go in the encrypted-vault spe
   - Android: in the Android Keystore, optionally requiring biometric authentication.
 - **In memory,** keys live in `zeroize`-on-drop types and are never logged. Locking the vault, and an optional idle timeout, drop them.
 
+### Linux desktop lifecycle
+
+- New vaults require a zxcvbn score of 4 and a matching passphrase confirmation. The same strength check applies when changing the passphrase. Unlock accepts existing credentials regardless of score.
+- The user verifies a separate copy of the recovery key before the app creates the vault. Cancelling verification leaves the folder untouched.
+- The keyring entry is scoped to the local vault path and a SHA-256 digest of the wrapped recovery key. Only the master key is stored as the secret. Passphrase changes preserve that entry. Forgetting it removes the local entry for the current path.
+- Manual lock and the optional five-minute inactivity timer require a passphrase or recovery key to resume the locked session. The timer is off at launch. Remembered keys can be used when opening a vault, including after restarting the app. A user with access to the unlocked system keyring can therefore regain access.
+- Locking stops watching, cancels indexing between files and releases the active vault and workspace. In-flight worker operations release their own keys when they finish. Unsaved buffers remain in process memory (ADR-0010). A session-only identity derived from the master key with HKDF label `vmn-e2ee-1 session identity` prevents restoring them into a replacement vault. The app requires unlocking before closing or switching if drafts remain.
+
 ### Inside the core
+
+- Vault selection checks the resolved path before opening or creating a vault. The core rejects `.vibemata/` and its descendants, plus `objects/` and its descendants in encrypted vaults. The desktop can offer to open the enclosing encrypted vault with the user's confirmation. An unrelated folder named `objects` remains usable.
 
 - **A storage backend behind `Vault`** (ADR-0003): `PlainStore` for ordinary vaults and `EncryptedStore` for encrypted ones. Callers keep using `NotePath`, `FolderPath`, `NoteVersion` and `Vault::scan`, and never see object IDs.
 - **On unlock,** the backend reads the first 4 KiB of every object and builds the tree, with a map from path to object ID, in memory. A snapshot of this map is saved in the encrypted cache (see Local data) and checked like the index of ADR-0011: by the size and modification time of each object file.
@@ -163,11 +173,10 @@ The app shows this list to the user when encryption is turned on (Requirements Â
 - Opening a vault reads 4 KiB of every object once; later openings check sizes and times, as the index does.
 - Syncthing's own "untrusted device" encryption can still be added on top, for example for a NAS. It encrypts the already encrypted objects again, and the extra layer costs little.
 - The trash of one device cannot undo a deletion made on another device. This remains for the version-history design (ADR-0002), as it does for plaintext vaults.
-- New dependencies in the core, all pure Rust (RustCrypto): `chacha20poly1305`, `argon2`, `hkdf`, `sha2`, `zeroize`, `getrandom`, plus `zxcvbn`. The Linux client adds a Secret Service client (`oo7` or `secret-service`).
+- New dependencies in the core, all pure Rust (RustCrypto): `chacha20poly1305`, `argon2`, `hkdf`, `sha2`, `zeroize`, `getrandom`, plus `zxcvbn`. The Linux client uses `secret-service` with its Rust crypto backend on worker threads.
 - **Open:**
   - **Deleting or rolling back an object is not detected.** Each object is authenticated on its own. A device with write access to the synced folder could delete an object, or put back an older valid version of it, and the app would not notice. Detecting this needs signed records that devices keep for each other. This is a possible later version of the format, and its absence is stated in the list of what stays visible.
   - Argon2id settings are to be confirmed by measuring them on a low-end Android device.
-  - The Secret Service library: `oo7` (async, also supports the Flatpak portal) or `secret-service`.
 
 ## Implementation steps
 

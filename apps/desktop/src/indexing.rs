@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gtk::glib;
 use vibemata_core::index::VaultIndex;
@@ -33,6 +34,7 @@ pub(crate) struct Indexing {
     /// Incremented for each vault opened, so a build of a previous vault that
     /// finishes late is ignored.
     generation: u32,
+    session: Arc<()>,
     /// A worker thread is building the index.
     running: bool,
     /// Changes reported while it was building, applied when it is done.
@@ -139,11 +141,11 @@ impl Ui {
     /// one, so the next launch only reads notes that changed meanwhile. A
     /// snapshot that cannot be used is reported on stderr and rebuilt.
     fn build_index(self: &Rc<Self>) {
-        let (vault, previous, generation) = {
+        let (vault, previous, generation, session) = {
             let mut state = self.state.borrow_mut();
             let Some(vault) = state.vault.clone() else { return };
             state.indexing.running = true;
-            (vault, state.index.clone(), state.indexing.generation)
+            (vault, state.index.clone(), state.indexing.generation, Arc::downgrade(&state.indexing.session))
         };
         // An encrypted vault's snapshot is sealed with its local key (ADR-0012).
         let key = vault.local_key();
@@ -159,7 +161,11 @@ impl Ui {
                 }
                 Some(Ok(None)) | None => VaultIndex::default(),
             });
-            let result = VaultIndex::build(&vault, previous);
+            let active = || session.strong_count() != 0;
+            let Some(result) = VaultIndex::build_while(&vault, previous, active).transpose() else { return };
+            if !active() {
+                return;
+            }
             profile::note(|| {
                 let notes = result.as_ref().map_or(0, VaultIndex::note_count);
                 format!("index {notes} notes: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0)
