@@ -26,10 +26,80 @@ type OpenHandler = Rc<dyn Fn(NotePath)>;
 type RenameHandler = Rc<dyn Fn(Item, String)>;
 type MoveHandler = Rc<dyn Fn(Item, FolderPath)>;
 
+// Keep the native expander and its keyboard/focus behavior. GTK inserts an
+// indent per ancestor and an extra placeholder before a non-expandable leaf.
+// Skip that last placeholder so top-level notes have no spurious guide.
 const CSS: &str = "
-listview.note-tree > row.drop-target { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+listview.note-tree.navigation-sidebar { padding: 5px 0; }
+listview.note-tree.navigation-sidebar > row {
+    min-height: 30px;
+    padding: 0 5px;
+    margin: 0 6px;
+    border-radius: 6px;
+}
+listview.note-tree treeexpander > indent,
+listview.note-tree treeexpander > expander {
+    min-width: 16px;
+    margin: 0;
+    padding: 0;
+}
+listview.note-tree treeexpander > indent:not(:nth-last-child(2)) {
+    background-image: linear-gradient(alpha(@window_fg_color, 0.16), alpha(@window_fg_color, 0.16));
+    background-size: 1px 100%;
+    background-position: center;
+    background-repeat: no-repeat;
+}
+listview.note-tree .folder-name { font-weight: 600; }
+label.unsaved-dot { font-size: 0.68em; font-weight: normal; }
+listview.note-tree > row.drop-target,
 listview.note-tree.drop-target { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+label.note-drop-hint {
+    padding: 6px 10px;
+    border-radius: 8px;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    font-weight: 600;
+}
 ";
+
+// Let the desktop supply its own high-contrast selection and hover colors.
+const COLORS: &str = "
+listview.note-tree.navigation-sidebar > row:hover { background-color: alpha(@window_fg_color, 0.065); }
+listview.note-tree.navigation-sidebar > row:selected {
+    color: @window_fg_color;
+    background-color: alpha(@accent_bg_color, 0.17);
+}
+listview.note-tree.navigation-sidebar > row:selected:hover { background-color: alpha(@accent_bg_color, 0.24); }
+label.unsaved-dot { color: @accent_color; }
+listview.note-tree .note-icon { opacity: 0.76; }
+listview.note-tree.navigation-sidebar > row.drop-target { background-color: alpha(@accent_bg_color, 0.24); }
+";
+
+fn sidebar_style() -> gtk::CssProvider {
+    let provider = gtk::CssProvider::new();
+    let manager = adw::StyleManager::default();
+    let update = {
+        let provider = provider.clone();
+        move |style: &adw::StyleManager| {
+            let colors = if style.is_high_contrast() { "" } else { COLORS };
+            provider.load_from_data(&format!("{CSS}{colors}"));
+        }
+    };
+    update(&manager);
+    manager.connect_high_contrast_notify(update);
+    provider
+}
+
+/// Keep the same unsaved marker in the tree and the workspace header.
+pub(super) fn unsaved_dot() -> gtk::Label {
+    gtk::Label::builder()
+        .label("●")
+        .css_classes(["unsaved-dot"])
+        .tooltip_text("Unsaved changes")
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build()
+}
 
 /// A row of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +109,7 @@ pub enum Item {
 }
 
 pub struct Sidebar {
-    pub widget: gtk::ScrolledWindow,
+    pub widget: gtk::Overlay,
     shared: Rc<Shared>,
 }
 
@@ -60,8 +130,12 @@ struct Shared {
     bound: RefCell<HashMap<String, gtk::TreeExpander>>,
     /// The key of the row being renamed.
     renaming: RefCell<Option<String>>,
+    /// Only a drag originating in this tree can request a move.
+    dragging: RefCell<Option<gtk::TreeListRow>>,
+    drop_hint: gtk::Label,
     /// The widget highlighted as the target of a drag.
     drop_highlight: RefCell<Option<gtk::Widget>>,
+    expand_timer: Cell<Option<glib::SourceId>>,
     /// Keys of the notes with unsaved edits, marked with a dot.
     unsaved: RefCell<HashSet<String>>,
 }
@@ -72,18 +146,33 @@ impl Sidebar {
         let list_view = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
         list_view.add_css_class("navigation-sidebar");
         list_view.add_css_class("note-tree");
-        let provider = gtk::CssProvider::new();
-        provider.load_from_data(CSS);
+        let provider = sidebar_style();
         gtk::style_context_add_provider_for_display(
             &list_view.display(),
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        let widget = gtk::ScrolledWindow::builder()
+        let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .margin_start(6)
             .width_request(200)
             .child(&list_view)
             .build();
+
+        let widget = gtk::Overlay::builder().child(&scroll).build();
+        let drop_hint = gtk::Label::builder()
+            .css_classes(["note-drop-hint"])
+            .can_target(false)
+            .ellipsize(gtk::pango::EllipsizeMode::Start)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(8)
+            .margin_bottom(8)
+            .visible(false)
+            .build();
+        widget.add_overlay(&drop_hint);
 
         let shared = Rc::new(Shared {
             list_view: list_view.clone(),
@@ -96,7 +185,10 @@ impl Sidebar {
             menus: RefCell::default(),
             bound: RefCell::default(),
             renaming: RefCell::default(),
+            dragging: RefCell::default(),
+            drop_hint,
             drop_highlight: RefCell::default(),
+            expand_timer: Cell::default(),
             unsaved: RefCell::default(),
         });
         list_view.set_factory(Some(&row_factory(&shared)));
@@ -208,6 +300,7 @@ impl Sidebar {
     /// Replaces the tree, keeping expanded folders expanded, and selects `select`
     /// (expanding its folders) without opening it. Ends a rename in progress.
     pub fn set_tree(&self, tree: &VaultTree, select: Option<&NotePath>) {
+        self.shared.end_drag();
         self.shared.renaming.replace(None);
         let expanded = self.expanded_keys();
         let children = Rc::new(children_of(tree));
@@ -402,34 +495,87 @@ impl Shared {
         }
     }
 
-    /// Highlights where a drop at (`x`, `y`) would move to, and returns that folder.
-    fn drop_folder_at(&self, x: f64, y: f64) -> FolderPath {
-        let key = self.list_view.pick(x, y, gtk::PickFlags::DEFAULT).and_then(|w| row_of(&w)).and_then(|r| row_key(&r));
-        let folder = match key.and_then(|key| item_of(&key)) {
-            Some(Item::Folder(folder)) => folder,
-            Some(Item::Note(note)) => note.folder(),
+    /// Resolve both the preview and the actual move from the same row and
+    /// coordinates. A note is a shortcut for its containing folder.
+    fn drop_at(&self, x: f64, y: f64) -> Option<(Item, FolderPath)> {
+        let source = self.dragging.borrow().clone()?;
+        let item = row_item(&source)?;
+        let picked = self.list_view.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        let folder = match row_of(&picked) {
+            Some(row) => match row_item(&row)? {
+                Item::Folder(folder) => folder,
+                Item::Note(note) => note.folder(),
+            },
             None => FolderPath::root(),
         };
-        let highlight = if folder.is_root() {
-            Some(self.list_view.clone().upcast::<gtk::Widget>())
-        } else {
-            let key = key_of(&Item::Folder(folder.clone()));
-            key.and_then(|key| self.bound.borrow().get(&key).and_then(WidgetExt::parent))
-        };
-        self.set_drop_highlight(highlight);
-        folder
+        can_move_into(&item, &folder).then_some((item, folder))
     }
 
-    fn set_drop_highlight(&self, widget: Option<gtk::Widget>) {
+    fn preview_drop(self: &Rc<Self>, x: f64, y: f64) -> gdk::DragAction {
+        let Some((_, folder)) = self.drop_at(x, y) else {
+            self.clear_drop();
+            return gdk::DragAction::empty();
+        };
+        let (highlight, message) = if folder.is_root() {
+            (Some(self.list_view.clone().upcast::<gtk::Widget>()), "Move to vault root".to_string())
+        } else {
+            let expander = key_of(&Item::Folder(folder.clone()))
+                .and_then(|key| self.bound.borrow().get(&key).cloned());
+            (expander.and_then(|widget| widget.parent()), format!("Move to {folder}"))
+        };
+        self.set_drop_highlight(highlight);
+        // Keep the hint opposite the pointer, even when the target's parent
+        // has scrolled out of view. The overlay never intercepts the drag.
+        if let Some(overlay) = self.drop_hint.parent()
+            && let Some(point) = self.list_view.compute_point(&overlay, &gtk::graphene::Point::new(x as f32, y as f32))
+        {
+            let near_top = point.y() < overlay.height() as f32 / 2.0;
+            self.drop_hint.set_valign(if near_top { gtk::Align::End } else { gtk::Align::Start });
+        }
+        if self.drop_hint.text() != message.as_str() {
+            self.drop_hint.set_text(&message);
+        }
+        self.drop_hint.set_visible(true);
+        gdk::DragAction::MOVE
+    }
+
+    fn clear_drop(self: &Rc<Self>) {
+        self.set_drop_highlight(None);
+        self.drop_hint.set_visible(false);
+        self.drop_hint.set_text("");
+    }
+
+    fn end_drag(self: &Rc<Self>) {
+        self.dragging.take();
+        self.clear_drop();
+    }
+
+    fn set_drop_highlight(self: &Rc<Self>, widget: Option<gtk::Widget>) {
         let previous = self.drop_highlight.replace(widget.clone());
         if previous == widget {
             return;
+        }
+        if let Some(timer) = self.expand_timer.take() {
+            timer.remove();
         }
         if let Some(previous) = previous {
             previous.remove_css_class("drop-target");
         }
         if let Some(widget) = widget {
             widget.add_css_class("drop-target");
+            // Start the delay only when the target changes. Pointer motion
+            // inside a row should neither reset the timer nor open it twice.
+            if let Some(row) = row_of(&widget)
+                && row.is_expandable() && !row.is_expanded()
+            {
+                let weak = Rc::downgrade(self);
+                let timer = glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                    let Some(shared) = weak.upgrade() else { return };
+                    shared.expand_timer.take();
+                    row.set_expanded(true);
+                });
+                self.expand_timer.set(Some(timer));
+            }
         }
     }
 }
@@ -441,18 +587,18 @@ fn row_factory(shared: &Rc<Shared>) -> gtk::SignalListItemFactory {
     let weak = Rc::downgrade(shared);
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
-        let icon = gtk::Image::new();
-        let label = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        let icon = gtk::Image::builder().pixel_size(16).build();
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .single_line_mode(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
         let entry = gtk::Entry::builder().hexpand(true).build();
         let stack = gtk::Stack::builder().hhomogeneous(false).vhomogeneous(false).hexpand(true).build();
         stack.add_named(&label, Some("label"));
         stack.add_named(&entry, Some("entry"));
-        let dot = gtk::Label::builder()
-            .label("●")
-            .tooltip_text("Unsaved changes")
-            .margin_end(6)
-            .visible(false)
-            .build();
+        let dot = unsaved_dot();
+        dot.set_margin_end(4);
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         content.append(&icon);
         content.append(&stack);
@@ -492,17 +638,27 @@ fn row_factory(shared: &Rc<Shared>) -> gtk::SignalListItemFactory {
         entry.add_controller(focus);
 
         let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
-        let weak = weak.clone();
+        let prepare = weak.clone();
         let weak_expander = expander.downgrade();
         drag.connect_prepare(move |source, _, _| {
-            let shared = weak.upgrade()?;
+            let shared = prepare.upgrade()?;
             let expander = weak_expander.upgrade()?;
-            let key = expander.list_row().and_then(|row| row_key(&row))?;
+            let row = expander.list_row()?;
+            let key = row_key(&row)?;
             if shared.renaming.borrow().as_deref() == Some(key.as_str()) {
                 return None;
             }
-            source.set_icon(Some(&gtk::WidgetPaintable::new(expander.child().as_ref())), 0, 0);
-            Some(gdk::ContentProvider::for_value(&key.to_value()))
+            // Keep the original icon even if scrolling recycles this row.
+            let icon = gtk::WidgetPaintable::new(expander.child().as_ref()).current_image();
+            source.set_icon(Some(&icon), 0, 0);
+            shared.dragging.replace(Some(row.clone()));
+            Some(gdk::ContentProvider::for_value(&row.to_value()))
+        });
+        let finish_drag = weak.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(shared) = finish_drag.upgrade() {
+                shared.end_drag();
+            }
         });
         expander.add_controller(drag);
     });
@@ -516,11 +672,22 @@ fn row_factory(shared: &Rc<Shared>) -> gtk::SignalListItemFactory {
         let Some(key) = row_key(&row) else { return };
         let Some(content) = expander.child() else { return };
         if let Some(icon) = content.first_child().and_downcast::<gtk::Image>() {
-            icon.set_icon_name(Some(if is_folder(&key) { "folder-symbolic" } else { "text-x-generic-symbolic" }));
+            if is_folder(&key) {
+                icon.remove_css_class("note-icon");
+                icon.set_icon_name(Some("folder-symbolic"));
+            } else {
+                icon.add_css_class("note-icon");
+                icon.set_icon_name(Some("text-x-generic-symbolic"));
+            }
         }
         if let Some(stack) = content.first_child().and_then(|icon| icon.next_sibling()).and_downcast::<gtk::Stack>() {
             if let Some(label) = stack.child_by_name("label").and_downcast::<gtk::Label>() {
-                label.set_label(display_name(&key));
+                if is_folder(&key) {
+                    label.add_css_class("folder-name");
+                } else {
+                    label.remove_css_class("folder-name");
+                }
+                label.set_text(display_name(&key));
             }
             stack.set_visible_child_name("label");
         }
@@ -538,6 +705,12 @@ fn row_factory(shared: &Rc<Shared>) -> gtk::SignalListItemFactory {
         if shared.renaming.borrow().as_deref() == Some(key.as_str()) {
             shared.renaming.replace(None);
         }
+        // The list recycles row widgets while autoscrolling during a drag.
+        let parent = expander.parent();
+        let highlighted = parent.is_some() && *shared.drop_highlight.borrow() == parent;
+        if highlighted {
+            shared.set_drop_highlight(None);
+        }
         let mut bound = shared.bound.borrow_mut();
         if bound.get(&key) == Some(&expander) {
             bound.remove(&key);
@@ -549,30 +722,29 @@ fn row_factory(shared: &Rc<Shared>) -> gtk::SignalListItemFactory {
 /// Accepts rows dragged within the tree: onto a folder moves into it, onto a note
 /// into the note's folder, onto the empty area into the top folder.
 fn drop_target(shared: &Rc<Shared>) -> gtk::DropTarget {
-    let target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    // A row is local to this process. Ordinary text from another application
+    // must not be interpreted as a request to move a matching vault path.
+    let target = gtk::DropTarget::new(gtk::TreeListRow::static_type(), gdk::DragAction::MOVE);
     let weak = Rc::downgrade(shared);
-    target.connect_motion(move |_, x, y| {
-        let Some(shared) = weak.upgrade() else { return gdk::DragAction::empty() };
-        shared.drop_folder_at(x, y);
-        gdk::DragAction::MOVE
-    });
+    let preview = move |_: &gtk::DropTarget, x, y| {
+        weak.upgrade().map_or_else(gdk::DragAction::empty, |shared| shared.preview_drop(x, y))
+    };
+    target.connect_enter(preview.clone());
+    target.connect_motion(preview);
     let weak = Rc::downgrade(shared);
     target.connect_leave(move |_| {
         if let Some(shared) = weak.upgrade() {
-            shared.set_drop_highlight(None);
+            shared.clear_drop();
         }
     });
     let weak = Rc::downgrade(shared);
     target.connect_drop(move |_, value, x, y| {
         let Some(shared) = weak.upgrade() else { return false };
-        let folder = shared.drop_folder_at(x, y);
-        shared.set_drop_highlight(None);
-        let Some(item) = value.get::<String>().ok().and_then(|key| item_of(&key)) else { return false };
-        let already_there = match &item {
-            Item::Note(note) => note.folder() == folder,
-            Item::Folder(source) => source.parent().as_ref() == Some(&folder) || source.contains(folder.as_path()),
-        };
-        if already_there {
+        let source = shared.dragging.borrow().clone();
+        let destination = shared.drop_at(x, y);
+        shared.end_drag();
+        let Some((item, folder)) = destination else { return false };
+        if value.get::<gtk::TreeListRow>().ok() != source {
             return false;
         }
         let on_move = shared.on_move.borrow().clone();
@@ -585,6 +757,15 @@ fn drop_target(shared: &Rc<Shared>) -> gtk::DropTarget {
     target
 }
 
+fn can_move_into(item: &Item, destination: &FolderPath) -> bool {
+    match item {
+        Item::Note(note) => note.folder() != *destination,
+        Item::Folder(source) => {
+            source.parent().as_ref() != Some(destination) && !source.contains(destination.as_path())
+        }
+    }
+}
+
 fn row_key(row: &gtk::TreeListRow) -> Option<String> {
     row.item().and_downcast::<gtk::StringObject>().map(|item| item.string().to_string())
 }
@@ -595,6 +776,10 @@ fn row_item(row: &gtk::TreeListRow) -> Option<Item> {
 
 /// The tree row a widget inside the list belongs to.
 fn row_of(widget: &gtk::Widget) -> Option<gtk::TreeListRow> {
+    // A hit on the row's padding still belongs to the row, not the vault root.
+    if widget.css_name() == "row" {
+        return widget.first_child().and_downcast::<gtk::TreeExpander>()?.list_row();
+    }
     widget.ancestor(gtk::TreeExpander::static_type()).and_downcast::<gtk::TreeExpander>()?.list_row()
 }
 
@@ -685,6 +870,23 @@ mod tests {
         assert_eq!(display_name("a/b/Note.md"), "Note");
         assert_eq!(display_name("a/b/"), "b");
         assert_eq!(display_name("README.MD"), "README");
+    }
+
+    #[test]
+    fn drag_preview_and_drop_reject_no_ops_and_folder_cycles() {
+        let root = FolderPath::root();
+        let folder = FolderPath::new("work").unwrap();
+        let child = FolderPath::new("work/drafts").unwrap();
+        let note = item_of("work/plan.md").unwrap();
+        assert!(!can_move_into(&note, &folder));
+        assert!(can_move_into(&note, &child));
+        assert!(can_move_into(&note, &root));
+
+        let source = item_of("work/").unwrap();
+        assert!(!can_move_into(&source, &root));
+        assert!(!can_move_into(&source, &folder));
+        assert!(!can_move_into(&source, &child));
+        assert!(can_move_into(&source, &FolderPath::new("workshop").unwrap()));
     }
 
     #[test]

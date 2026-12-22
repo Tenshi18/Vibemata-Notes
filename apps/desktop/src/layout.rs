@@ -22,6 +22,7 @@ pub(super) struct Layout {
     vault_name: gtk::Label,
     recent: gio::Menu,
     title: gtk::Label,
+    unsaved: gtk::Label,
     overflow: gtk::MenuButton,
     wide_menu: gio::Menu,
     compact_menu: gio::Menu,
@@ -82,7 +83,7 @@ fn menu_button(model: &gio::Menu, icon: &str, fallback: &str, tooltip: &str) -> 
 
 impl Layout {
     pub fn new(
-        sidebar: &gtk::ScrolledWindow,
+        sidebar: &gtk::Overlay,
         editor: &gtk::Box,
         vault_menu: &gio::Menu,
         create_menu: &gio::Menu,
@@ -147,7 +148,11 @@ impl Layout {
             .ellipsize(pango::EllipsizeMode::Middle)
             .css_classes(["title"])
             .build();
-        header.set_title_widget(Some(&title));
+        let unsaved = crate::sidebar::unsaved_dot();
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        heading.append(&unsaved);
+        heading.append(&title);
+        header.set_title_widget(Some(&heading));
 
         let wide_menu = gio::Menu::new();
         wide_menu.append_section(None, note_menu);
@@ -199,6 +204,7 @@ impl Layout {
             vault_name,
             recent,
             title,
+            unsaved,
             overflow,
             wide_menu,
             compact_menu,
@@ -228,14 +234,14 @@ impl Layout {
     }
 
     pub fn set_note(&self, path: Option<&NotePath>, dirty: bool) {
+        self.unsaved.set_visible(path.is_some() && dirty);
         let Some(path) = path else {
             self.title.set_text("Vibemata Notes");
             self.title.set_tooltip_text(None);
             return;
         };
         let stem = path.as_path().file_stem().unwrap_or_default().to_string_lossy();
-        let marker = if dirty { "● " } else { "" };
-        self.title.set_text(&format!("{marker}{stem}"));
+        self.title.set_text(&stem);
         let status = if dirty { " — Unsaved changes" } else { "" };
         self.title.set_tooltip_text(Some(&format!("{path}{status}")));
     }
