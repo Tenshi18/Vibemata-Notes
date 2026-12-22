@@ -62,7 +62,8 @@ pub struct Span {
     /// The element the span belongs to, without a trailing line break. Live
     /// preview shows [`Style::Markup`] only while the cursor or selection touches
     /// this range: `**` while the cursor is in or at the edge of the bold text, `#`
-    /// while it is on the heading. For other styles it equals `range`.
+    /// while it is on the heading. Ordered markers share their enclosing list
+    /// range for alignment. Task markers include the preceding bullet.
     pub element: Range<usize>,
 }
 
@@ -186,7 +187,22 @@ pub fn highlight(text: &str) -> Vec<Span> {
             }
             Event::End(_) => {
                 let Some(open) = stack.pop() else { continue };
-                if let Some(first) = open.first {
+                if open.gaps == Gaps::ListMarker
+                    && source.as_bytes().get(open.range.start).is_some_and(u8::is_ascii_digit)
+                    && let Some(list) = stack.last()
+                {
+                    // Empty items have no first child. Keep their number aligned
+                    // while the user is still typing.
+                    let item = &source[open.range.clone()];
+                    let end = open.first.unwrap_or_else(|| {
+                        open.range.start + item.find(['\r', '\n']).unwrap_or(item.len())
+                    });
+                    spans.add_with_element(
+                        open.range.start..end,
+                        Style::ListMarker,
+                        without_line_break(source, &list.range),
+                    );
+                } else if let Some(first) = open.first {
                     match open.gaps {
                         Gaps::None => {}
                         Gaps::ListMarker => {
@@ -473,6 +489,12 @@ mod tests {
         assert_eq!(spans_of(text, Style::Markup), ["$", "$"]);
         let marker = highlight(text).into_iter().find(|s| s.style == Style::TaskMarker { checked: false });
         assert_eq!(marker.map(|s| &text[s.element]), Some("- [ ]"));
+    }
+
+    #[test]
+    fn marks_empty_numbered_items_while_typing() {
+        let text = "9. nine\n10. \n11.";
+        assert_eq!(spans_of(text, Style::ListMarker), ["9. ", "10. ", "11."]);
     }
 
     #[test]
