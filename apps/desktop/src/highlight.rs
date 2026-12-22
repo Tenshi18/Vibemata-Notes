@@ -8,6 +8,7 @@
 //! checkboxes and `•` ([`crate::overlays`]).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use gtk::gdk::RGBA;
@@ -19,6 +20,9 @@ use crate::overlays::{Overlay, Overlays};
 
 /// Heading sizes relative to body text, for levels 1 to 6.
 const HEADING_SCALES: [f64; 6] = [1.6, 1.4, 1.25, 1.1, 1.0, 1.0];
+// CommonMark permits up to nine digits in a list marker.
+const MAX_SHIFT: i32 = 8;
+const MARKER_FEATURES: &str = "tnum=1,kern=0";
 
 /// Text tags for each style, plus the live-preview state. The tags belong to one
 /// buffer's tag table.
@@ -41,6 +45,8 @@ pub struct Highlighter {
     completed: gtk::TextTag,
     hashtag: gtk::TextTag,
     list_marker: gtk::TextTag,
+    number_offsets: Vec<gtk::TextTag>,
+    margin_digits: i32,
     markup: gtk::TextTag,
     /// Hides markup in live preview.
     hidden: gtk::TextTag,
@@ -161,7 +167,28 @@ impl Highlighter {
         let rule = gtk::TextTag::new(None);
         let task_marker = gtk::TextTag::builder().family("monospace").weight(700).build();
         let completed = gtk::TextTag::builder().strikethrough(true).build();
-        let list_marker = gtk::TextTag::new(None);
+        // Keep equal-length numbers aligned even when the font narrows "1"
+        // or kerns a digit against the following punctuation.
+        let list_marker = gtk::TextTag::builder().font_features(MARKER_FEATURES).build();
+        // Measure with the same tabular figures used for the markers.
+        let digit = editor.create_pango_layout(Some("0"));
+        let attrs = pango::AttrList::new();
+        attrs.insert(pango::AttrFontFeatures::new(MARKER_FEATURES));
+        digit.set_attributes(Some(&attrs));
+        let width = digit.pixel_size().0.max(1);
+        let margin = editor.left_margin();
+        let margin_digits = (margin / width).min(MAX_SHIFT);
+        // Negative shifts use a hanging indent to restore the normal margin
+        // on wrapped lines. Positive shifts only indent the first line.
+        let number_offsets: Vec<_> = (-margin_digits..=MAX_SHIFT)
+            .map(|shift| {
+                let pixels = shift * width;
+                gtk::TextTag::builder()
+                    .left_margin(margin + pixels.min(0))
+                    .indent(pixels)
+                    .build()
+            })
+            .collect();
         let markup = gtk::TextTag::new(None);
         let hidden = gtk::TextTag::builder().invisible(true).build();
         // Painted in the view's background colour (set in `set_dark`). A transparent
@@ -182,6 +209,7 @@ impl Highlighter {
         for tag in [&block_quote, &table, &code_block, &front_matter, &html]
             .into_iter()
             .chain(&headings)
+            .chain(&number_offsets)
             .chain([
                 &strong,
                 &emphasis,
@@ -224,6 +252,8 @@ impl Highlighter {
             completed,
             hashtag,
             list_marker,
+            number_offsets,
+            margin_digits,
             markup,
             hidden,
             ghost,
@@ -292,7 +322,7 @@ impl Highlighter {
     }
 
     fn all_tags(&self) -> impl Iterator<Item = &gtk::TextTag> {
-        self.headings.iter().chain([
+        self.headings.iter().chain(&self.number_offsets).chain([
             &self.strong,
             &self.emphasis,
             &self.strikethrough,
@@ -409,13 +439,21 @@ impl Highlighter {
         });
         let tagging = std::time::Instant::now();
         let mut concealed = Vec::new();
-        for span in char_spans(&text, &spans) {
+        let converted = char_spans(&text, &spans);
+        let widest = list_widths(&converted);
+        for span in converted {
             let style = span.style;
-            buffer.apply_tag(
-                self.tag(style),
-                &buffer.iter_at_offset(span.range.start),
-                &buffer.iter_at_offset(span.range.end),
-            );
+            let start = buffer.iter_at_offset(span.range.start);
+            let end = buffer.iter_at_offset(span.range.end);
+            buffer.apply_tag(self.tag(style), &start, &end);
+            // Paragraph margins would also move any preceding quote or bullet.
+            if span.digits > 0 && start.starts_line() {
+                let shift = number_shift(span.digits, widest[&span.element.start], self.margin_digits);
+                if shift != 0 {
+                    let tag = &self.number_offsets[(shift + self.margin_digits) as usize];
+                    buffer.apply_tag(tag, &start, &end);
+                }
+            }
             let (range, kind) = match style {
                 Style::Markup => (span.range, Conceal::Hide),
                 Style::TaskMarker { checked } => {
@@ -447,6 +485,22 @@ struct CharSpan {
     range: Range<i32>,
     style: Style,
     element: Range<i32>,
+    digits: i32,
+}
+
+fn list_widths(spans: &[CharSpan]) -> HashMap<i32, i32> {
+    let mut widths = HashMap::new();
+    for span in spans.iter().filter(|s| s.digits > 0) {
+        let width = widths.entry(span.element.start).or_insert(0);
+        *width = span.digits.max(*width);
+    }
+    widths
+}
+
+/// Keep the units digit in its usual column unless the widest number
+/// would extend past the left edge of the editor.
+fn number_shift(digits: i32, widest: i32, margin_digits: i32) -> i32 {
+    (widest - margin_digits).max(1) - digits
 }
 
 /// Converts the core's byte ranges to the character offsets GTK uses, in one pass.
@@ -470,7 +524,17 @@ fn char_spans(text: &str, spans: &[Span]) -> Vec<CharSpan> {
     spans
         .iter()
         .filter_map(|span| {
-            Some(CharSpan { range: convert(&span.range)?, style: span.style, element: convert(&span.element)? })
+            let digits = if span.style == Style::ListMarker {
+                text[span.range.clone()].bytes().take_while(u8::is_ascii_digit).count() as i32
+            } else {
+                0
+            };
+            Some(CharSpan {
+                range: convert(&span.range)?,
+                style: span.style,
+                element: convert(&span.element)?,
+                digits,
+            })
         })
         .collect()
 }
@@ -480,13 +544,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aligns_numbers_per_list_even_when_the_margin_is_full() {
+        let text = "9. a\n10. b\n99. c\n100. \n\nbreak\n\n999. d\n1000. e";
+        let spans = char_spans(text, &markdown::highlight(text));
+        let widths = list_widths(&spans);
+        let shifts: Vec<_> = spans.iter()
+            .filter(|s| s.digits > 0)
+            .map(|s| number_shift(s.digits, widths[&s.element.start], 2))
+            .collect();
+        assert_eq!(shifts, [0, -1, -1, -2, -1, -2]);
+    }
+
+    #[test]
     fn char_spans_count_characters_not_bytes() {
         let text = "ä **ö** ü";
         let spans = [Span { range: 3..5, style: Style::Markup, element: 3..9 }];
         assert_eq!(text.get(3..9), Some("**ö**"));
         assert_eq!(
             char_spans(text, &spans),
-            [CharSpan { range: 2..4, style: Style::Markup, element: 2..7 }]
+            [CharSpan { range: 2..4, style: Style::Markup, element: 2..7, digits: 0 }]
         );
     }
 }
