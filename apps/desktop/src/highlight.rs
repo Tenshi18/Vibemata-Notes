@@ -33,6 +33,12 @@ pub struct Highlighter {
     strikethrough: gtk::TextTag,
     code: gtk::TextTag,
     code_block: gtk::TextTag,
+    highlight: gtk::TextTag,
+    code_label: gtk::TextTag,
+    code_keyword: gtk::TextTag,
+    code_string: gtk::TextTag,
+    code_comment: gtk::TextTag,
+    bullet: gtk::TextTag,
     math: gtk::TextTag,
     link: gtk::TextTag,
     footnote: gtk::TextTag,
@@ -80,6 +86,9 @@ struct Concealed {
 enum Conceal {
     /// Markup: made invisible.
     Hide,
+    CodeHeader,
+    Rule,
+    Quote,
     /// A bullet and task marker (`- [ ]`, the concealed range): painted in the
     /// background colour and covered by a checkbox. Nothing before it on the line
     /// is invisible, so GTK reports its position correctly; text after invisible
@@ -98,6 +107,9 @@ struct Palette {
     tag: RGBA,
     math: RGBA,
     code_background: RGBA,
+    highlight: RGBA,
+    inline_background: RGBA,
+    string: RGBA,
 }
 
 impl Palette {
@@ -110,7 +122,10 @@ impl Palette {
                 link: rgb(0x78, 0xae, 0xed),
                 tag: rgb(0xdc, 0x8a, 0xdd),
                 math: rgb(0x8f, 0xf0, 0xa4),
-                code_background: RGBA::new(1.0, 1.0, 1.0, 0.07),
+                code_background: RGBA::new(1.0, 1.0, 1.0, 0.065),
+                highlight: RGBA::new(1.0, 0.78, 0.16, 0.30),
+                inline_background: RGBA::new(0.58, 0.72, 1.0, 0.15),
+                string: rgb(0x9c, 0xd9, 0xac),
             }
         } else {
             Self {
@@ -120,6 +135,9 @@ impl Palette {
                 tag: rgb(0x91, 0x41, 0xac),
                 math: rgb(0x26, 0xa2, 0x69),
                 code_background: RGBA::new(0.0, 0.0, 0.0, 0.05),
+                highlight: RGBA::new(1.0, 0.83, 0.17, 0.48),
+                inline_background: RGBA::new(0.12, 0.34, 0.65, 0.10),
+                string: rgb(0x18, 0x70, 0x42),
             }
         }
     }
@@ -150,7 +168,27 @@ impl Highlighter {
             .style(pango::Style::Italic)
             .build();
         let table = monospace();
-        let code_block = monospace();
+        let code_block = gtk::TextTag::builder()
+            .family("monospace")
+            .scale(0.94)
+            .left_margin(editor.left_margin() + 14)
+            .right_margin(editor.right_margin() + 14)
+            .pixels_above_lines(2)
+            .pixels_below_lines(2)
+            .build();
+        let highlight = gtk::TextTag::new(None);
+        let code_label = gtk::TextTag::builder()
+            .family("sans-serif")
+            .weight(700)
+            .scale(0.80)
+            .letter_spacing(pango::SCALE)
+            .pixels_above_lines(7)
+            .pixels_below_lines(7)
+            .build();
+        let code_keyword = gtk::TextTag::builder().weight(600).build();
+        let code_string = gtk::TextTag::new(None);
+        let code_comment = gtk::TextTag::builder().style(pango::Style::Italic).build();
+        let bullet = gtk::TextTag::builder().letter_spacing(4 * pango::SCALE).build();
         let front_matter = monospace();
         let html = monospace();
         let headings = HEADING_SCALES.map(|scale| {
@@ -168,7 +206,7 @@ impl Highlighter {
         let footnote = gtk::TextTag::builder().rise(4 * pango::SCALE).scale(0.85).build();
         let hashtag = gtk::TextTag::new(None);
         let math = monospace();
-        let code = monospace();
+        let code = gtk::TextTag::builder().family("monospace").scale(0.94).build();
         let rule = gtk::TextTag::new(None);
         let task_marker = gtk::TextTag::builder().family("monospace").weight(700).build();
         let completed = gtk::TextTag::builder().strikethrough(true).build();
@@ -224,11 +262,17 @@ impl Highlighter {
                 &hashtag,
                 &math,
                 &code,
+                &highlight,
+                &code_keyword,
+                &code_string,
+                &code_comment,
+                &bullet,
                 &rule,
                 &task_marker,
                 &completed,
                 &list_marker,
                 &markup,
+                &code_label,
                 &hidden,
                 &ghost,
                 &squeeze,
@@ -245,6 +289,12 @@ impl Highlighter {
             strikethrough,
             code,
             code_block,
+            highlight,
+            code_label,
+            code_keyword,
+            code_string,
+            code_comment,
+            bullet,
             math,
             link,
             footnote,
@@ -294,7 +344,14 @@ impl Highlighter {
         }
         self.hashtag.set_foreground_rgba(Some(&palette.tag));
         self.math.set_foreground_rgba(Some(&palette.math));
-        self.code.set_background_rgba(Some(&palette.code_background));
+        self.highlight.set_background_rgba(Some(&palette.highlight));
+        self.code.set_background_rgba(Some(&palette.inline_background));
+        self.code.set_foreground_rgba(Some(&palette.link));
+        self.code_label.set_foreground_rgba(Some(&palette.link));
+        self.code_label.set_paragraph_background_rgba(Some(&palette.inline_background));
+        self.code_keyword.set_foreground_rgba(Some(&palette.tag));
+        self.code_string.set_foreground_rgba(Some(&palette.string));
+        self.code_comment.set_foreground_rgba(Some(&palette.dim));
         self.code_block
             .set_paragraph_background_rgba(Some(&palette.code_background));
     }
@@ -310,6 +367,11 @@ impl Highlighter {
             Style::Strikethrough => &self.strikethrough,
             Style::Code => &self.code,
             Style::CodeBlock => &self.code_block,
+            Style::Highlight => &self.highlight,
+            Style::CodeLabel => &self.markup,
+            Style::CodeKeyword => &self.code_keyword,
+            Style::CodeString => &self.code_string,
+            Style::CodeComment => &self.code_comment,
             Style::Math => &self.math,
             Style::Link => &self.link,
             Style::FootnoteReference => &self.footnote,
@@ -321,7 +383,8 @@ impl Highlighter {
             Style::TaskMarker { .. } => &self.task_marker,
             Style::CompletedTask => &self.completed,
             Style::Tag => &self.hashtag,
-            Style::ListMarker | Style::Bullet => &self.list_marker,
+            Style::ListMarker => &self.list_marker,
+            Style::Bullet => &self.bullet,
             Style::Markup => &self.markup,
         }
     }
@@ -333,6 +396,11 @@ impl Highlighter {
             &self.strikethrough,
             &self.code,
             &self.code_block,
+            &self.highlight,
+            &self.code_keyword,
+            &self.code_string,
+            &self.code_comment,
+            &self.bullet,
             &self.math,
             &self.link,
             &self.footnote,
@@ -380,9 +448,7 @@ impl Highlighter {
         let shown: Vec<bool> = concealed
             .iter()
             .map(|c| match c.kind {
-                // Always a checkbox in live preview: toggled by clicking, edited in
-                // source mode. Revealing it under the cursor looked broken.
-                Conceal::Checkbox { .. } => !live,
+                Conceal::Quote => !live,
                 _ => !live || (c.element.start <= to && c.element.end >= from),
             })
             .collect();
@@ -396,7 +462,9 @@ impl Highlighter {
         };
         let set_concealed = |c: &Concealed, conceal: bool| match &c.kind {
             Conceal::Hide => set_tag(&self.hidden, &c.range, conceal),
-            Conceal::Bullet => set_tag(&self.ghost, &c.range, conceal),
+            Conceal::CodeHeader => set_tag(&self.code_label, &c.range, conceal),
+            Conceal::Quote => {}
+            Conceal::Rule | Conceal::Bullet => set_tag(&self.ghost, &c.range, conceal),
             Conceal::Checkbox { marker, .. } => {
                 set_tag(&self.ghost, &c.range, conceal);
                 set_tag(&self.squeeze, &(c.range.start..marker.start), conceal);
@@ -405,7 +473,7 @@ impl Highlighter {
         };
         if force || previous.len() != shown.len() {
             let (start, end) = buffer.bounds();
-            for tag in [&self.hidden, &self.ghost, &self.squeeze, &self.task_font] {
+            for tag in [&self.hidden, &self.ghost, &self.squeeze, &self.task_font, &self.code_label] {
                 buffer.remove_tag(tag, &start, &end);
             }
             for (c, _) in concealed.iter().zip(&shown).filter(|(_, shown)| !**shown) {
@@ -429,7 +497,9 @@ impl Highlighter {
                     checked: *checked,
                 }),
                 Conceal::Bullet => Some(Overlay::Bullet { marker: c.range.clone() }),
-                Conceal::Hide => None,
+                Conceal::Quote => Some(Overlay::Quote(c.range.clone())),
+                Conceal::Rule => Some(Overlay::Rule(c.range.clone())),
+                Conceal::Hide | Conceal::CodeHeader => None,
             })
             .collect();
         self.concealed.replace(concealed);
@@ -453,6 +523,7 @@ impl Highlighter {
         let mut concealed = Vec::new();
         let converted = char_spans(&text, &spans);
         let widest = list_widths(&converted);
+        let mut quote_end = 0;
         for span in converted {
             let style = span.style;
             let start = buffer.iter_at_offset(span.range.start);
@@ -466,15 +537,30 @@ impl Highlighter {
                     buffer.apply_tag(tag, &start, &end);
                 }
             }
+            let mut element = span.element;
             let (range, kind) = match style {
                 Style::Markup => (span.range, Conceal::Hide),
+                // Paragraph properties must cover the hidden opening fence too.
+                Style::CodeLabel => (element.start..span.range.end, Conceal::CodeHeader),
+                Style::Rule => (span.range, Conceal::Rule),
+                // One rail for a quote, including nested paragraphs.
+                Style::BlockQuote if span.range.start >= quote_end => {
+                    quote_end = span.range.end;
+                    (span.range, Conceal::Quote)
+                }
                 Style::TaskMarker { checked } => {
-                    (span.element.clone(), Conceal::Checkbox { checked, marker: span.range })
+                    // Reveal the original marker even at the start of the task
+                    // text. Only the marker itself is covered by the widget.
+                    let cover = element.clone();
+                    if matches!(end.char(), ' ' | '\t') {
+                        element.end += 1;
+                    }
+                    (cover, Conceal::Checkbox { checked, marker: span.range })
                 }
                 Style::Bullet => (span.range, Conceal::Bullet),
                 _ => continue,
             };
-            concealed.push(Concealed { range, element: span.element, kind });
+            concealed.push(Concealed { range, element, kind });
         }
         crate::profile::note(|| {
             format!("  apply {} spans: {:.1} ms", spans.len(), tagging.elapsed().as_secs_f64() * 1000.0)

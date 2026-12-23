@@ -1,5 +1,5 @@
 //! Widgets drawn over source text in live preview (ADR-0007): task checkboxes
-//! and list bullets.
+//! list bullets, block quote bars and horizontal rules.
 //!
 //! The buffer text is never changed to show them. The covered syntax (`[ ]`,
 //! `[x]`, `-`) stays in the text, made transparent by the highlighter, and a
@@ -29,7 +29,9 @@ checkbutton.task-checkbox > check {
     min-width: 0.875em; min-height: 0.875em; margin: 0; padding: 0;
     -gtk-icon-size: 0.75em; border-radius: 3px;
 }
-label.list-bullet { padding: 0; margin: 0; }
+label.list-bullet { padding: 0; margin: 0; font-weight: bold; opacity: 0.8; }
+box.note-quote-bar { background-color: currentColor; opacity: 0.32; border-radius: 2px; }
+box.note-rule { background-color: currentColor; opacity: 0.24; }
 ";
 
 /// What to draw over a range of the buffer (character offsets).
@@ -40,6 +42,14 @@ pub enum Overlay {
     Checkbox { cover: Range<i32>, marker: Range<i32>, checked: bool },
     /// Over a `-`, `*` or `+` bullet character.
     Bullet { marker: Range<i32> },
+    Quote(Range<i32>),
+    Rule(Range<i32>),
+}
+
+#[derive(Clone)]
+struct Bar {
+    range: Range<i32>,
+    orientation: gtk::Orientation,
 }
 
 pub struct Overlays {
@@ -64,6 +74,8 @@ struct Shared {
     /// rest are hidden.
     checkboxes: RefCell<Vec<gtk::CheckButton>>,
     bullets: RefCell<Vec<gtk::Label>>,
+    bars: RefCell<Vec<gtk::Box>>,
+    decorations: RefCell<Vec<Bar>>,
     /// All overlays of the note, inside the window or not.
     tasks: RefCell<Vec<Task>>,
     bullet_markers: RefCell<Vec<Range<i32>>>,
@@ -85,11 +97,22 @@ impl Overlays {
             editor: editor.clone(),
             checkboxes: RefCell::default(),
             bullets: RefCell::default(),
+            bars: RefCell::default(),
+            decorations: RefCell::default(),
             tasks: RefCell::default(),
             bullet_markers: RefCell::default(),
             shown_markers: RefCell::default(),
             reposition_pending: Cell::new(false),
         });
+        // A resize can change rule widths without changing the note height.
+        if let Some(adjustment) = editor.hadjustment() {
+            let weak = Rc::downgrade(&shared);
+            adjustment.connect_page_size_notify(move |_| {
+                if let Some(shared) = weak.upgrade() {
+                    Shared::schedule_reposition(&shared);
+                }
+            });
+        }
         // Line heights change after layout (new text, wrapping on resize): the
         // total height changes with them, so follow it. Scrolling moves the window.
         if let Some(adjustment) = editor.vadjustment() {
@@ -142,6 +165,7 @@ impl Overlays {
     pub fn invalidate_positions(&self) {
         self.shared.tasks.borrow_mut().clear();
         self.shared.bullet_markers.borrow_mut().clear();
+        self.shared.decorations.borrow_mut().clear();
         self.shared.shown_markers.borrow_mut().clear();
     }
 
@@ -149,16 +173,39 @@ impl Overlays {
     pub fn set(&self, overlays: &[Overlay]) {
         let mut tasks = Vec::new();
         let mut bullet_markers = Vec::new();
+        let mut decorations = Vec::new();
         for overlay in overlays {
             match overlay {
                 Overlay::Checkbox { cover, marker, checked } => {
                     tasks.push(Task { cover: cover.clone(), marker: marker.clone(), checked: *checked });
                 }
                 Overlay::Bullet { marker } => bullet_markers.push(marker.clone()),
+                Overlay::Quote(range) => decorations.push(Bar {
+                    range: range.clone(),
+                    orientation: gtk::Orientation::Vertical,
+                }),
+                Overlay::Rule(range) => decorations.push(Bar {
+                    range: range.clone(),
+                    orientation: gtk::Orientation::Horizontal,
+                }),
             }
+        }
+        // Hide newly revealed markers before the next layout frame. Moving
+        // the remaining widgets still waits for the new text geometry.
+        let hidden: Vec<_> = {
+            let markers = self.shared.shown_markers.borrow();
+            let widgets = self.shared.checkboxes.borrow();
+            markers.iter().zip(widgets.iter())
+                .filter(|(marker, _)| tasks.binary_search_by_key(&marker.start, |task| task.marker.start).is_err())
+                .map(|(_, widget)| widget.clone())
+                .collect()
+        };
+        for widget in hidden {
+            widget.set_visible(false);
         }
         self.shared.tasks.replace(tasks);
         self.shared.bullet_markers.replace(bullet_markers);
+        self.shared.decorations.replace(decorations);
         // Tag changes invalidate line geometry. Query it after layout, never
         // synchronously in the middle of a restyle.
         Shared::schedule_reposition(&self.shared);
@@ -180,6 +227,7 @@ impl Shared {
 
     fn new_bullet(&self) -> gtk::Label {
         let bullet = gtk::Label::new(Some("•"));
+        bullet.set_can_target(false);
         bullet.add_css_class("list-bullet");
         self.editor.add_overlay(&bullet, 0, 0);
         bullet
@@ -264,7 +312,6 @@ impl Shared {
                     // after `]`: the bullet and marker under it are shrunk and sit
                     // low in the line.
                     self.place(checkbox.upcast_ref(), &task.cover, task.marker.end);
-                    checkbox.set_visible(true);
                 }
                 None => checkbox.set_visible(false),
             }
@@ -277,13 +324,14 @@ impl Shared {
             match bullet_markers.get(i) {
                 Some(marker) => {
                     self.place(bullet.upcast_ref(), marker, marker.start);
-                    bullet.set_visible(true);
                 }
                 None => bullet.set_visible(false),
             }
         }
         self.checkboxes.replace(checkboxes);
         self.bullets.replace(bullets);
+        let decorations: Vec<_> = self.decorations.borrow().iter().filter(|bar| in_window(&bar.range)).cloned().collect();
+        self.place_bars(&decorations);
         crate::profile::note(|| {
             let adjustment = self.editor.vadjustment();
             format!(
@@ -303,6 +351,38 @@ impl Shared {
         self.shown_markers.replace(tasks.into_iter().map(|task| task.marker).collect());
     }
 
+    fn place_bars(&self, decorations: &[Bar]) {
+        let mut bars = self.bars.take();
+        let buffer = self.editor.buffer();
+        let left = self.editor.left_margin();
+        for (i, bar) in decorations.iter().enumerate() {
+            let start = buffer.iter_at_offset(bar.range.start);
+            let (class, x, y, width, height) = if bar.orientation == gtk::Orientation::Vertical {
+                let (top, _) = self.editor.line_yrange(&start);
+                let (last, height) = self.editor.line_yrange(&buffer.iter_at_offset(bar.range.end - 1));
+                ("note-quote-bar", left, top + 2, 3, (last + height - top - 4).max(1))
+            } else {
+                let pos = self.editor.iter_location(&start);
+                let width = self.editor.width() - self.editor.right_margin() - pos.x();
+                ("note-rule", pos.x(), pos.y() + pos.height() / 2, width.max(1), 1)
+            };
+            if bars.len() == i {
+                let bar = gtk::Box::builder().can_target(false).build();
+                self.editor.add_overlay(&bar, 0, 0);
+                bars.push(bar);
+            }
+            let bar = &bars[i];
+            bar.set_css_classes(&[class]);
+            bar.set_size_request(width, height);
+            self.editor.move_overlay(bar, x, y);
+            bar.set_visible(true);
+        }
+        for bar in &bars[decorations.len()..] {
+            bar.set_visible(false);
+        }
+        self.bars.replace(bars);
+    }
+
     /// Centres `widget` horizontally over `range` and vertically on the
     /// character at `vertical`.
     fn place(&self, widget: &gtk::Widget, range: &Range<i32>, vertical: i32) {
@@ -310,6 +390,9 @@ impl Shared {
         let start = self.editor.iter_location(&buffer.iter_at_offset(range.start));
         let end = self.editor.iter_location(&buffer.iter_at_offset(range.end));
         let line = self.editor.iter_location(&buffer.iter_at_offset(vertical));
+        // A hidden pooled widget can measure as zero and end up covering
+        // the caret at the right edge of the marker when shown again.
+        widget.set_visible(true);
         let (_, width, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
         let (_, height, _, _) = widget.measure(gtk::Orientation::Vertical, -1);
         let range_width = if end.y() == start.y() { end.x() - start.x() } else { width };

@@ -144,7 +144,19 @@ pub fn note_meta(text: &str) -> NoteMeta {
                 for tag in find_tags(source, range.clone()) {
                     tags.push(source[tag.start + 1..tag.end].to_string());
                 }
-                append_text(&mut stack, &content);
+                // Use the same plain-text delimiters as the editor. Escapes
+                // and entities can give the decoded event different offsets.
+                if content.contains("==") && source[range.clone()] == *content {
+                    let mut start = range.start;
+                    for mark in crate::markdown::highlights(source, range.clone()) {
+                        append_text(&mut stack, &source[start..mark.start]);
+                        append_text(&mut stack, &source[mark.start + 2..mark.end - 2]);
+                        start = mark.end;
+                    }
+                    append_text(&mut stack, &source[start..range.end]);
+                } else {
+                    append_text(&mut stack, &content);
+                }
                 if let Some(Kind::Block { text_end }) =
                     stack.iter_mut().rev().map(|open| &mut open.kind).find(|kind| matches!(kind, Kind::Block { .. }))
                 {
@@ -398,6 +410,15 @@ mod tests {
     fn inline_tags_skip_code_and_are_listed_once() {
         let meta = note_meta("#one and #one\n\n`#code`\n\n```\n#fenced\n```\n\n# Heading #two\n");
         assert_eq!(meta.tags, ["one", "two"]);
+    }
+
+    #[test]
+    fn highlights_are_plain_text_in_headings_and_labels() {
+        let text = "# ==Read me==\n\n[==Next==](next.md)\n";
+        let meta = note_meta(text);
+        assert_eq!(meta.headings[0].text, "Read me");
+        assert_eq!(&text[meta.headings[0].range.clone()], "# ==Read me==");
+        assert_eq!(meta.links[0].label.as_deref(), Some("Next"));
     }
 
     #[test]

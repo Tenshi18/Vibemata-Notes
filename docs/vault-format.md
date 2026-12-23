@@ -18,6 +18,7 @@ Desktop export creates a new ordinary folder from the visible tree of an unlocke
   - A byte-order mark and line endings are preserved as found.
   - Non-UTF-8 files are reported, never converted.
   - Syntax: CommonMark, plus tables, task lists, strikethrough, footnotes, `$…$`/`$$…$$` math, wiki-links and embeds (§5) and front matter (§3) (ADR-0007).
+  - `==text==` highlights a nonempty stretch of plain text within one inline text run. Each delimiter is exactly two unescaped equals signs. The characters immediately inside the delimiters must be non-whitespace. Highlights do not cross line breaks or other Markdown nodes. Code, math, HTML blocks and front matter keep literal equals signs. Heading text and link labels in the index omit paired highlight delimiters. The note retains them.
 - **Names the app creates** for notes and folders avoid the characters `[ ] # ^ |`, because they break links, and `\ : * ? " < >`, because other systems the vault may sync to do not allow them (ADR-0009). Existing files with such names are still read.
 - **Attachments** are all other non-hidden files. They are referenced by relative links.
 - **Hidden entries** (names starting with `.`) are ignored, including other apps' folders. Symbolic links are not followed (ADR-0003).
