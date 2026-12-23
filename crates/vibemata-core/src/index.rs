@@ -25,7 +25,8 @@ use crate::vault::{FileStamp, FolderPath, NotePath, Vault, VaultError};
 const SNAPSHOT_MAGIC: &[u8; 8] = b"VMNINDEX";
 /// Changed whenever the snapshot's content changes shape, including any type in
 /// [`NoteMeta`]; an older snapshot is then discarded and the index rebuilt.
-const SNAPSHOT_VERSION: u32 = 1;
+// Version 2 strips highlight delimiters from indexed headings and link labels.
+const SNAPSHOT_VERSION: u32 = 2;
 /// The purpose a snapshot is sealed under for an encrypted vault (ADR-0012).
 const SNAPSHOT_PURPOSE: &str = "index";
 /// Files modified this close to when a snapshot was written may have changed

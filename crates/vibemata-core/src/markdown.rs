@@ -6,7 +6,9 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+
+mod code;
 
 /// What a highlighted range of source text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,10 +18,16 @@ pub enum Style {
     Strong,
     Emphasis,
     Strikethrough,
+    /// The contents of a paired `==highlight==`.
+    Highlight,
     /// Inline code, including its backticks.
     Code,
     /// A fenced or indented code block, including fences.
     CodeBlock,
+    CodeLabel,
+    CodeKeyword,
+    CodeString,
+    CodeComment,
     /// Inline or display math, including its `$` delimiters.
     Math,
     /// A Markdown link, image, wiki-link or embed.
@@ -132,6 +140,7 @@ struct Open {
     last: usize,
     /// Whether text inside may contain `#tags` (not in code, front matter or HTML).
     scan_tags: bool,
+    fence: Option<code::Fence>,
     /// For a list item: its `[ ]`/`[x]` marker, if it is a task.
     task: Option<Range<usize>>,
 }
@@ -174,6 +183,10 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 if let Some(style) = style {
                     spans.add(range.clone(), style);
                 }
+                let fence = match &tag {
+                    Tag::CodeBlock(CodeBlockKind::Fenced(info)) => Some(code::Fence::new(info)),
+                    _ => None,
+                };
                 let quote = matches!(tag, Tag::BlockQuote(_));
                 // The outermost quote marks the `>` of all nested ones.
                 if quote && !stack.iter().any(|open| open.quote) {
@@ -183,10 +196,13 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 }
                 let opaque = matches!(tag, Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::HtmlBlock);
                 let scan_tags = !opaque && stack.last().is_none_or(|parent| parent.scan_tags);
-                stack.push(Open { last: range.start, range, gaps, quote, first: None, scan_tags, task: None });
+                stack.push(Open { last: range.start, range, gaps, quote, first: None, scan_tags, fence, task: None });
             }
             Event::End(_) => {
                 let Some(open) = stack.pop() else { continue };
+                if open.fence.is_some() {
+                    code::fences(source, &open.range, open.last, &mut spans);
+                }
                 if open.gaps == Gaps::ListMarker
                     && source.as_bytes().get(open.range.start).is_some_and(u8::is_ascii_digit)
                     && let Some(list) = stack.last()
@@ -232,8 +248,18 @@ pub fn highlight(text: &str) -> Vec<Span> {
                 }
                 match leaf {
                     Event::Text(_) if stack.last().is_none_or(|open| open.scan_tags) => {
+                        for mark in highlights(source, range.clone()) {
+                            spans.add(mark.start + 2..mark.end - 2, Style::Highlight);
+                            spans.add_markup(mark.start..mark.start + 2, mark.clone());
+                            spans.add_markup(mark.end - 2..mark.end, mark);
+                        }
                         for tag in find_tags(source, range) {
                             spans.add(tag, Style::Tag);
+                        }
+                    }
+                    Event::Text(_) => {
+                        if let Some(fence) = stack.last_mut().and_then(|open| open.fence.as_mut()) {
+                            fence.tokens(source, range, &mut spans);
                         }
                     }
                     Event::Code(_) => {
@@ -250,7 +276,7 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     }
                     Event::Html(_) | Event::InlineHtml(_) => spans.add(range, Style::Html),
                     Event::FootnoteReference(_) => spans.add(range, Style::FootnoteReference),
-                    Event::Rule => spans.add(range, Style::Rule),
+                    Event::Rule => spans.add(without_line_break(source, &range), Style::Rule),
                     Event::TaskListMarker(checked) => {
                         if checked {
                             let line_end = source[range.end..].find(['\r', '\n']).map_or(source.len(), |i| range.end + i);
@@ -476,6 +502,33 @@ fn quote_markers(source: &str, range: Range<usize>) -> Vec<(Range<usize>, Range<
     markers
 }
 
+/// Pair exact runs of two equals signs within one plain Markdown text run.
+/// Whitespace just inside a delimiter would turn ordinary comparisons into marks.
+pub(crate) fn highlights(source: &str, range: Range<usize>) -> Vec<Range<usize>> {
+    let mut marks = Vec::new();
+    let mut pending = None;
+    for (relative, _) in source[range.clone()].match_indices("==") {
+        let at = range.start + relative;
+        let before = &source[..at];
+        let after = &source[at + 2..range.end];
+        if before.ends_with('=')
+            || source[at + 2..].starts_with('=')
+            || before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+        {
+            continue;
+        }
+        if let Some(start) = pending
+            && !before.ends_with(char::is_whitespace)
+        {
+            marks.push(start..at + 2);
+            pending = None;
+        } else if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            pending = Some(at);
+        }
+    }
+    marks
+}
+
 fn is_tag_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
@@ -515,6 +568,69 @@ mod tests {
             .filter(|span| span.style == style)
             .map(|span| &text[span.range])
             .collect()
+    }
+
+    #[test]
+    fn highlights_plain_text_with_original_unicode_offsets() {
+        let text = "\u{feff}📝 ==заметка== and ==two words==.";
+        assert_eq!(spans_of(text, Style::Highlight), ["заметка", "two words"]);
+        let elements: Vec<_> = highlight(text)
+            .into_iter()
+            .filter(|s| s.style == Style::Markup)
+            .map(|s| &text[s.element])
+            .collect();
+        assert_eq!(elements, ["==заметка==", "==заметка==", "==two words==", "==two words=="]);
+    }
+
+    #[test]
+    fn leaves_literal_equals_alone() {
+        for text in [
+            "a == b == c", "===literal===", "==unfinished", "==two\nlines==", "\\==escaped==",
+            "`==code==`", "~~~\n==code==\n~~~", "---\ntitle: ==yaml==\n---\n", "$==math==$",
+        ] {
+            assert!(spans_of(text, Style::Highlight).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn fences_keep_labels_line_breaks_and_literal_code() {
+        let text = "````rust\nlet name = \"λ //\"; // note\n```\n````\nafter";
+        assert_eq!(spans_of(text, Style::Markup), ["````", "````"]);
+        assert_eq!(spans_of(text, Style::CodeLabel), ["rust"]);
+        assert_eq!(spans_of(text, Style::CodeKeyword), ["let"]);
+        assert_eq!(spans_of(text, Style::CodeString), ["\"λ //\""]);
+        assert_eq!(spans_of(text, Style::CodeComment), ["// note"]);
+        assert_eq!(spans_of("~~~py\r\npass\r\n~~~\r\n", Style::Markup), ["~~~", "~~~"]);
+        assert_eq!(spans_of("~~~unknown\ntext ~~~", Style::Markup), ["~~~"]);
+        assert!(spans_of("```unknown\nlet\n```", Style::CodeKeyword).is_empty());
+        assert!(spans_of("    let x = 1;\n", Style::Markup).is_empty());
+    }
+
+    #[test]
+    fn language_label_keeps_original_case_and_excludes_fence_options() {
+        let text = "~~~  Rust linenos\nlet a = 1;\n~~~\n";
+        let label = highlight(text).into_iter().find(|s| s.style == Style::CodeLabel).unwrap();
+        assert_eq!(&text[label.range], "Rust");
+        assert_eq!(&text[label.element], text.trim_end());
+        assert!(spans_of("~~~\nplain\n~~~", Style::CodeLabel).is_empty());
+    }
+
+    #[test]
+    fn fenced_languages_keep_comments_and_strings_distinct() {
+        let text = concat!(
+            "~~~py\ndef greet():\n    return '# hi' # note\n~~~\n\n",
+            "~~~js\nconst x = `//`;\n~~~\n\n",
+            "~~~ts\n/* interface */ type T = string;\n~~~\n\n",
+            "~~~json\n{\"active\": true}\n~~~\n"
+        );
+        assert_eq!(spans_of(text, Style::CodeKeyword), ["def", "return", "const", "type", "true"]);
+        assert_eq!(spans_of(text, Style::CodeComment), ["# note", "/* interface */"]);
+        assert_eq!(spans_of(text, Style::CodeString), ["'# hi'", "`//`", "\"active\""]);
+    }
+
+    #[test]
+    fn rules_leave_the_next_paragraph_on_a_new_line() {
+        assert_eq!(spans_of("before\n\n***\nnext", Style::Rule), ["***"]);
     }
 
     #[test]

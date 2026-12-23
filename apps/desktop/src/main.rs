@@ -1697,9 +1697,52 @@ mod list_buffer_tests {
         let highlighter = Highlighter::new(editor, false, true);
         let settled = highlighter.overlays_settled_probe();
         window.present();
-        buffer.set_text("- [x] done\n- [ ] task\n\n1. one\n2. two\n\n");
+        let markdown = concat!(
+            "==important== and `inline`\n\n> quote\n> continued\n\n---\n\n",
+            "```rust\nlet x = 1;\n```\n\n- [X] done\n- [ ] task\n\n1. one\n2. two\n\n"
+        );
+        buffer.set_text(markdown);
         buffer.place_cursor(&buffer.end_iter());
         highlighter.apply(buffer);
+        let visible = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        assert!(visible().starts_with("important and inline\n"));
+        assert!(visible().contains("rust\nlet x = 1;\n"));
+        assert!(!visible().contains("```"));
+        let label = markdown.find("rust").unwrap() as i32;
+        let label_tags = || buffer.iter_at_offset(label).tags();
+        assert!(label_tags().iter().any(|tag| tag.letter_spacing() > 0));
+        assert!(label_tags().iter().all(|tag| tag.text_transform() == gtk::pango::TextTransform::None));
+        buffer.place_cursor(&buffer.iter_at_offset(label + 1));
+        highlighter.update_hidden(buffer, false);
+        assert!(visible().contains("```rust"));
+
+        // The sample is ASCII up to both task markers.
+        for task in ["- [X]", "- [ ]"] {
+            let start = markdown.find(task).unwrap() as i32;
+            let at = |step| buffer.iter_at_offset(start + step);
+            let covered = || at(0).tags().iter().any(|tag| tag.is_scale_set() && tag.scale() < 0.1);
+            for step in [0, 1, 2, 3, 4, 5, 6] {
+                buffer.place_cursor(&at(step));
+                highlighter.update_hidden(buffer, false);
+                assert_eq!(buffer.cursor_position(), start + step);
+                assert!(!covered());
+            }
+            buffer.place_cursor(&at(7));
+            highlighter.update_hidden(buffer, false);
+            assert!(covered());
+            buffer.select_range(&at(3), &at(1));
+            highlighter.update_hidden(buffer, false);
+            assert!(buffer.has_selection());
+            assert!(!covered());
+        }
+        highlighter.set_live(buffer, false);
+        assert_eq!(visible().as_str(), markdown);
+        highlighter.set_live(buffer, true);
+        buffer.place_cursor(&buffer.iter_at_offset(3));
+        highlighter.update_hidden(buffer, false);
+        assert!(visible().starts_with("==important=="));
+        assert_eq!(buffer_text(buffer), markdown);
+        buffer.place_cursor(&buffer.end_iter());
         for text in ["-", " ", "📝", "\n- ", "next"] {
             buffer.insert_at_cursor(text);
             highlighter.invalidate_positions();

@@ -16,6 +16,7 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
   - YAML front matter.
 
   One function (`markdown::parser_options`) defines these, and every parse uses it.
+  The core also pairs `==` delimiters in plain text events according to the vault format (§2). Both highlighting and metadata extraction use the same matcher. Index snapshot version 2 refreshes cached heading text and link labels.
 - **Highlighting API:** `markdown::highlight(text) -> Vec<Span>`.
   - Each span is a byte range plus a `Style` (heading, strong, link, code, tag, …).
   - Syntax punctuation is a separate `Markup` style, so the editor can dim or hide it. That covers `#`, `**`, `[`, `](url)`, backticks, `$` and `>`.
@@ -27,6 +28,7 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
   - Colours follow the light/dark style.
   - Body text uses the theme's proportional font at 12 pt. Code, tables, math and front matter use a monospace font.
   - Both modes use the full editor pane with 32 px side margins. List and quote indents are relative to the left margin. Line and heading spacing are display properties and leave the Markdown unchanged.
+  - Highlights use an amber background. Inline code has a tinted background and monospace text. Code blocks have inset text and a shaded paragraph background. The core identifies the fence label and basic keyword, string and comment spans in Rust, Python, JavaScript, TypeScript and JSON blocks. This lightweight scanner does not validate code. Other languages retain plain monospace styling.
 - **Two editing modes in the same `GtkTextView`.** Ctrl+E or the "Source" button switches between them:
   - **Live preview** (the default): `Markup` gets an invisible tag. It is shown dimmed, so it can be edited, only while the cursor or selection touches the element it belongs to:
     - `**` while the cursor is inside the bold text or at its edge;
@@ -35,13 +37,17 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
 
     The core reports each markup span's element for this.
 
+    Moving into a highlight reveals both `==` delimiters. Moving into a fenced block reveals the opening and closing fences together. Outside the active block, the first word of the info string appears in a tinted header with its original capitalization. The line breaks stay visible throughout.
+
+    Block quotes have a vertical bar along the outer quote. A thematic break has a horizontal line until the cursor or selection touches it. Both use non-interactive overlays positioned after layout, with no characters inserted into the note.
+
     **Task markers** are drawn as checkboxes:
     - The bullet and marker together (`- [ ]`) are painted in the view's background colour, so they keep their space but cannot be seen. A transparent colour does not work: GTK draws alpha 0 as opaque, and a tiny alpha stopped all text from being drawn.
     - A `GtkCheckButton` is placed over it as a text-view overlay and repositioned after layout. They are also repositioned when the view's height changes: at startup the text is laid out before the view has its height. Nothing is placed before the view has a width and a height; checkboxes placed then were not drawn, and without the height trigger they stayed hidden until another note was opened.
     - Clicking the checkbox rewrites the character between the brackets as one undoable edit. The checkbox takes no input itself. Otherwise the text view takes the press first, moves the cursor into the marker and reveals the source. Instead, a click gesture in the capture phase on the editor's scrolled window handles presses on checkboxes before the text view sees them.
     - The text after a checked task, to the end of its line, is struck through.
     - The checkbox is centred over the whole `- [ ]`. The `- ` is not made invisible, because GTK reported the position of text after invisible text on the same line as if the invisible text were still there, which put the checkbox about one `- ` too far right. Instead, the `- ` is shrunk to almost no width (`scale` 0.01), and the `[ ]` uses regular monospace at 75 % size instead of bold, so task text starts close to bullet text. Monospace keeps `[ ]` and `[x]` equally wide, so checking a task does not shift its text.
-    - Unlike other syntax, it stays a checkbox wherever the cursor is. It is toggled by clicking and edited in source mode. Showing the raw `- [x]` while the cursor touched it, for example right after typing the `x`, looked broken.
+    - The caret or selection reveals the exact source marker, including its bullet and the case of `[x]` or `[X]`. The reveal area includes both edges and one following space or tab. Moving farther into the task text restores the clickable checkbox. Source mode always shows the Markdown.
     - On a checked task, only the task text is struck through, not the whitespace around it.
 
     **Bullets** (`-`, `*`, `+`) of other list items are painted the same way, and a `•` label is drawn over them in the same way. Numbered items keep their numbers.
@@ -77,7 +83,6 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
   - images (alt text only);
   - table layout;
   - math rendering;
-  - code-block fences;
   - front matter (not shown as a properties view).
 
   Each can later be rendered with child widgets or paintables placed over the source. That never changes the file text.
