@@ -155,6 +155,39 @@ struct Ui {
     state: RefCell<AppState>,
 }
 
+fn build_editor(blank: &gtk::TextBuffer) -> (gtk::TextView, gtk::ScrolledWindow) {
+    const MARGIN: i32 = 32;
+    let editor = gtk::TextView::builder()
+        .buffer(blank)
+        .css_classes(["note-editor"])
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .left_margin(MARGIN)
+        .right_margin(MARGIN)
+        .top_margin(32)
+        .bottom_margin(48)
+        .pixels_inside_wrap(5)
+        .pixels_above_lines(3)
+        .pixels_below_lines(3)
+        .sensitive(false)
+        .build();
+    // Keep the theme's font family. Install the size before the highlighter
+    // measures tabular digits for hanging list indents.
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data("textview.note-editor { font-size: 12pt; }");
+    gtk::style_context_add_provider_for_display(
+        &editor.display(),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let editor_scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&editor)
+        .build();
+    (editor, editor_scroll)
+}
+
 fn build_window(app: &adw::Application) {
     if let Some(window) = app.active_window() {
         window.present();
@@ -164,20 +197,7 @@ fn build_window(app: &adw::Application) {
     let sidebar = Sidebar::new();
 
     let blank = gtk::TextBuffer::new(None);
-    let editor = gtk::TextView::builder()
-        .buffer(&blank)
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .left_margin(24)
-        .right_margin(24)
-        .top_margin(16)
-        .bottom_margin(16)
-        .sensitive(false)
-        .build();
-    let editor_scroll = gtk::ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .child(&editor)
-        .build();
+    let (editor, editor_scroll) = build_editor(&blank);
     let banner = adw::Banner::builder()
         .button_label("Resolve…")
         .use_markup(false)
@@ -244,8 +264,8 @@ fn build_window(app: &adw::Application) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Vibemata Notes")
-        .width_request(320)
-        .height_request(240)
+        .width_request(640)
+        .height_request(480)
         .default_width(1100)
         .default_height(720)
         .content(&toolbar)

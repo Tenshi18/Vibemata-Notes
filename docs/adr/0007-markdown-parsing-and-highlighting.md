@@ -25,7 +25,8 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
   - Ranges are UTF-8 byte offsets. Each client converts them to its own text offsets: characters in GTK, UTF-16 on Android.
 - **Desktop editor:** stays a plain `GtkTextView`. Each `Style` maps to a `GtkTextTag`.
   - Colours follow the light/dark style.
-  - The body text uses a proportional font. Code, tables, math and front matter use a monospace font.
+  - Body text uses the theme's proportional font at 12 pt. Code, tables, math and front matter use a monospace font.
+  - Both modes use the full editor pane with 32 px side margins. List and quote indents are relative to the left margin. Line and heading spacing are display properties and leave the Markdown unchanged.
 - **Two editing modes in the same `GtkTextView`.** Ctrl+E or the "Source" button switches between them:
   - **Live preview** (the default): `Markup` gets an invisible tag. It is shown dimmed, so it can be edited, only while the cursor or selection touches the element it belongs to:
     - `**` while the cursor is inside the bold text or at its edge;
