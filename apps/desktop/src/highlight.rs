@@ -344,6 +344,13 @@ impl Highlighter {
         ])
     }
 
+    /// Old character ranges cannot be used while the next parse is pending.
+    pub fn invalidate_positions(&self) {
+        self.concealed.borrow_mut().clear();
+        self.shown.borrow_mut().clear();
+        self.overlays.invalidate_positions();
+    }
+
     /// A check for whether all checkbox and bullet moves have been carried out.
     pub fn overlays_settled_probe(&self) -> impl Fn() -> bool + 'static {
         self.overlays.settled_probe()

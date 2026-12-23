@@ -55,6 +55,7 @@ const STATE_SAVE_DELAY: Duration = Duration::from_secs(1);
 const RESTORE_TOP_MARK: &str = "vibemata-restore-top";
 
 fn main() -> glib::ExitCode {
+    profile::trace_gtk_index_errors();
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_window);
     app.run()
@@ -463,15 +464,39 @@ fn list_edits(
     markdown::list_number_edits(line, following, change)
 }
 
-// Edit below the cursor so it stays at the split or join point.
-// GTK invalidates text iterators after each buffer change.
+// Validate against the live line after GTK has performed the join. A stale
+// byte index can abort GTK before it returns an error to Rust.
+fn marker_bounds(buffer: &gtk::TextBuffer, first: i32, edit: &markdown::ListNumberEdit) -> Option<(i32, i32)> {
+    let index = first.checked_add(i32::try_from(edit.following_index).ok()?)?;
+    if index < 0 || index >= buffer.line_count() {
+        return None;
+    }
+    let line = buffer_line(buffer, index)?;
+    let digits = line.get(edit.digits.clone())?;
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || !line[..edit.digits.start].bytes().all(|b| matches!(b, b' ' | b'\t'))
+        || !line[edit.digits.end..].starts_with(['.', ')'])
+    {
+        return None;
+    }
+    // Both indentation and digits are ASCII, so these are also character counts.
+    let base = buffer.iter_at_line(index)?.offset();
+    Some((
+        base.checked_add(i32::try_from(edit.digits.start).ok()?)?,
+        base.checked_add(i32::try_from(edit.digits.end).ok()?)?,
+    ))
+}
+
 fn apply_list_edits(buffer: &gtk::TextBuffer, first: i32, edits: Vec<markdown::ListNumberEdit>) {
-    for edit in edits.into_iter().rev() {
-        let index = first + edit.following_index as i32;
-        let at = |byte: usize| buffer.iter_at_line_index(index, i32::try_from(byte).ok()?);
-        let (Some(mut start), Some(mut end)) = (at(edit.digits.start), at(edit.digits.end)) else {
-            break;
-        };
+    // Reject the whole batch if any range is invalid. Work backwards so later
+    // replacements cannot shift earlier offsets. Never retain GTK iterators.
+    let Some(bounds) = edits.iter().map(|edit| marker_bounds(buffer, first, edit)).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    for (edit, (from, to)) in edits.into_iter().zip(bounds).rev() {
+        let mut start = buffer.iter_at_offset(from);
+        let mut end = buffer.iter_at_offset(to);
         buffer.delete(&mut start, &mut end);
         buffer.insert(&mut start, &edit.replacement);
     }
@@ -606,6 +631,7 @@ impl Ui {
             if let Some(ui) = weak.upgrade()
                 && ui.buffer() == *buffer
             {
+                ui.highlighter.invalidate_positions();
                 ui.schedule_restyle(true);
             }
         });
@@ -1629,5 +1655,45 @@ mod list_buffer_tests {
         assert_eq!(buffer_text(&buffer), "19. prev\n20. next");
         buffer.place_cursor(&buffer.iter_at_offset(2));
         assert!(!ctrl_delete_in_list(&editor));
+
+        // A pending edit from a longer, indented list must never address
+        // byte 15 on the shorter bullet that replaced it.
+        let indent = " ".repeat(14);
+        buffer.set_text(&format!("- [x] done\n{indent}1. one\n{indent}2. two\n{indent}3. three"));
+        let edits = list_edits(&buffer, &format!("{indent}1. one"), 2, ListChange::InsertItem);
+        assert_eq!(edits.len(), 2);
+        let mixed = format!("- [x] done\n{indent}1. one\n- 📝\n{indent}3. three");
+        buffer.set_text(&mixed);
+        apply_list_edits(&buffer, 2, edits);
+        assert_eq!(buffer_text(&buffer), mixed);
+
+        mixed_list_layout(&editor, &buffer);
+    }
+
+    // Run on the same GTK thread as the buffer assertions above.
+    fn mixed_list_layout(editor: &gtk::TextView, buffer: &gtk::TextBuffer) {
+        let scroll = gtk::ScrolledWindow::builder().child(editor).build();
+        let window = gtk::Window::builder().default_width(640).default_height(480).child(&scroll).build();
+        let highlighter = Highlighter::new(editor, false, true);
+        let settled = highlighter.overlays_settled_probe();
+        window.present();
+        buffer.set_text("- [x] done\n- [ ] task\n\n1. one\n2. two\n\n");
+        buffer.place_cursor(&buffer.end_iter());
+        highlighter.apply(buffer);
+        for text in ["-", " ", "📝", "\n- ", "next"] {
+            buffer.insert_at_cursor(text);
+            highlighter.invalidate_positions();
+            highlighter.apply(buffer);
+        }
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !settled() && std::time::Instant::now() < deadline {
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        window.close();
+        assert!(settled());
+        assert!(buffer_text(buffer).ends_with("- 📝\n- next"));
     }
 }

@@ -4,6 +4,22 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// GTK aborts on an invalid line index, before Rust can report a panic.
+/// Print the call stack at the warning without logging any editor contents.
+pub fn trace_gtk_index_errors() {
+    if std::env::var_os("VIBEMATA_TRACE_GTK").is_none() {
+        return;
+    }
+    gtk::glib::log_set_writer_func(|level, fields| {
+        if fields.iter().any(|field| {
+            field.key() == "MESSAGE" && field.value_str().is_some_and(|s| s.contains("byte index off the end"))
+        }) {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
+        gtk::glib::log_writer_default(level, fields)
+    });
+}
+
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("VIBEMATA_PROFILE").is_some_and(|value| value != "0"))
