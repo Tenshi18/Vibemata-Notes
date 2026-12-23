@@ -26,8 +26,8 @@ checkbutton.task-checkbox, checkbutton.task-checkbox > check {
     transition: none; animation: none;
 }
 checkbutton.task-checkbox > check {
-    min-width: 12px; min-height: 12px; margin: 0; padding: 0;
-    -gtk-icon-size: 10px; border-radius: 3px;
+    min-width: 0.875em; min-height: 0.875em; margin: 0; padding: 0;
+    -gtk-icon-size: 0.75em; border-radius: 3px;
 }
 label.list-bullet { padding: 0; margin: 0; }
 ";

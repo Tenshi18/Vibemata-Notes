@@ -146,7 +146,7 @@ impl Highlighter {
     pub fn new(editor: &gtk::TextView, dark: bool, live: bool) -> Self {
         let buffer = editor.buffer();
         let block_quote = gtk::TextTag::builder()
-            .left_margin(44)
+            .left_margin(editor.left_margin() + 20)
             .style(pango::Style::Italic)
             .build();
         let table = monospace();
@@ -154,7 +154,12 @@ impl Highlighter {
         let front_matter = monospace();
         let html = monospace();
         let headings = HEADING_SCALES.map(|scale| {
-            gtk::TextTag::builder().weight(700).scale(scale).build()
+            gtk::TextTag::builder()
+                .weight(700)
+                .scale(scale)
+                .pixels_above_lines(8)
+                .pixels_below_lines(4)
+                .build()
         });
         let strong = gtk::TextTag::builder().weight(700).build();
         let emphasis = gtk::TextTag::builder().style(pango::Style::Italic).build();

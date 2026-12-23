@@ -40,6 +40,7 @@ The Android app needs the same behaviour from the shared core.
   - positions for the 200 most recently used notes in each vault.
 - **No unsaved text is stored.** Recovering a crash belongs to the planned version history (Requirements §6).
 - **Window handling is portable:**
+  - The desktop window requests a minimum of 640 × 480 logical pixels. This leaves room for the editor while keeping the compact sidebar layout available.
   - The window state stores the unmaximized size, maximization, sidebar width and the user’s choice to hide the sidebar (`sidebar_hidden`, default false). The size is a starting hint, which tiling and scrolling window managers override.
   - The window position is never stored or restored: Wayland does not allow it, and it would fight tiling layouts on X11.
   - At 700 scale-independent pixels or less, the note tree opens as a temporary overlay. Showing or hiding this drawer leaves the wide layout’s divider position and visibility unchanged. The threshold uses GTK’s text scaling and the window’s allocated width, independent of the desktop and display protocol.
