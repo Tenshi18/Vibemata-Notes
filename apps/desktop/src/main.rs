@@ -30,7 +30,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use vibemata_core::index::VaultIndex;
-use vibemata_core::markdown::{self, ListEnter};
+use vibemata_core::markdown::{self, ListChange, ListEnter};
 use vibemata_core::state::NotePosition;
 use vibemata_core::vault::{DiskState, Note, NotePath, NoteVersion, Vault, VaultError, VaultTree};
 use vibemata_core::watch::{VaultChanges, VaultWatcher};
@@ -328,15 +328,22 @@ fn build_window(app: &adw::Application) {
         move |_, _| ui.restore_vanished()
     });
     let keys = gtk::EventControllerKey::new();
-    // Before the text view inserts a plain line break.
+    // Handle list edits before the text view processes the key.
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let ui = Rc::clone(&ui);
         move |_, key, _, modifiers| {
-            let modified = modifiers.intersects(
-                gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK,
-            );
-            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) && !modified && ui.enter_in_list() {
+            let mods = modifiers & gtk::accelerator_get_default_mod_mask();
+            let handled = match key {
+                gdk::Key::Return | gdk::Key::KP_Enter if mods.is_empty() => ui.enter_in_list(),
+                gdk::Key::BackSpace if mods.is_empty() => ui.editor.is_editable() && backspace_in_list(&ui.buffer()),
+                gdk::Key::Delete | gdk::Key::KP_Delete if mods == gdk::ModifierType::CONTROL_MASK => {
+                    ctrl_delete_in_list(&ui.editor)
+                }
+                _ => false,
+            };
+            if handled {
+                ui.editor.scroll_mark_onscreen(&ui.buffer().get_insert());
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -435,6 +442,116 @@ fn build_window(app: &adw::Application) {
     if let Some(vault) = last_vault.filter(|vault| vault.is_dir()) {
         ui.load_vault(&vault);
     }
+}
+
+fn buffer_line(buffer: &gtk::TextBuffer, index: i32) -> Option<glib::GString> {
+    let start = buffer.iter_at_line(index)?;
+    let mut end = start;
+    if !end.ends_line() {
+        end.forward_to_line_end();
+    }
+    Some(buffer.text(&start, &end, true))
+}
+
+fn list_edits(
+    buffer: &gtk::TextBuffer,
+    line: &str,
+    first: i32,
+    change: ListChange,
+) -> Vec<markdown::ListNumberEdit> {
+    let following = (first..buffer.line_count()).map_while(|index| buffer_line(buffer, index));
+    markdown::list_number_edits(line, following, change)
+}
+
+// Edit below the cursor so it stays at the split or join point.
+// GTK invalidates text iterators after each buffer change.
+fn apply_list_edits(buffer: &gtk::TextBuffer, first: i32, edits: Vec<markdown::ListNumberEdit>) {
+    for edit in edits.into_iter().rev() {
+        let index = first + edit.following_index as i32;
+        let at = |byte: usize| buffer.iter_at_line_index(index, i32::try_from(byte).ok()?);
+        let (Some(mut start), Some(mut end)) = (at(edit.digits.start), at(edit.digits.end)) else {
+            break;
+        };
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, &edit.replacement);
+    }
+}
+
+/// Keep GTK's word deletion and group the resulting number changes with it.
+fn ctrl_delete_in_list(editor: &gtk::TextView) -> bool {
+    let buffer = editor.buffer();
+    let cursor = buffer.iter_at_mark(&buffer.get_insert());
+    if !editor.is_editable() || buffer.has_selection() || !cursor.starts_line() {
+        return false;
+    }
+    let index = cursor.line();
+    let Some(line) = buffer_line(&buffer, index) else { return false };
+    let first = index + 1;
+    if line.is_empty() && index > 0 {
+        let Some(previous) = buffer_line(&buffer, index - 1) else { return false };
+        let Some(next) = buffer_line(&buffer, first) else { return false };
+        if !markdown::numbered_siblings(&previous, &next) {
+            return false;
+        }
+        let edits = list_edits(&buffer, &previous, first, ListChange::JoinLines);
+        // Delete just the newline, leaving the next item's digits intact.
+        buffer.begin_user_action();
+        editor.emit_delete_from_cursor(gtk::DeleteType::Chars, 1);
+        apply_list_edits(&buffer, index, edits);
+        buffer.end_user_action();
+        return true;
+    }
+    let edits = list_edits(&buffer, &line, first, ListChange::RemoveItem);
+    if edits.is_empty() {
+        return false;
+    }
+    buffer.begin_user_action();
+    editor.emit_delete_from_cursor(gtk::DeleteType::WordEnds, 1);
+    if buffer_line(&buffer, index).as_ref() != Some(&line) {
+        apply_list_edits(&buffer, first, edits);
+    }
+    buffer.end_user_action();
+    true
+}
+
+/// Intercept only joins that need renumbering. The following siblings start
+/// after the joined line, except when a selection removes whole lines.
+fn backspace_in_list(buffer: &gtk::TextBuffer) -> bool {
+    let mut cursor = buffer.iter_at_mark(&buffer.get_insert());
+    let selection = buffer.selection_bounds();
+    let (anchor, first) = match selection {
+        Some((start, end)) if start.line() != end.line() => {
+            if start.starts_line() && end.starts_line() {
+                (start.line() - 1, end.line())
+            } else {
+                (start.line(), end.line() + 1)
+            }
+        }
+        None if cursor.starts_line() => (cursor.line() - 1, cursor.line() + 1),
+        _ => return false,
+    };
+    if anchor < 0 {
+        return false;
+    }
+    let Some(previous) = buffer_line(buffer, anchor) else { return false };
+    let edits = list_edits(buffer, &previous, first, ListChange::JoinLines);
+    if edits.is_empty() {
+        return false;
+    }
+
+    buffer.begin_user_action();
+    let deleted = if selection.is_some() {
+        buffer.delete_selection(true, true)
+    } else {
+        buffer.backspace(&mut cursor, true, true)
+    };
+    if deleted {
+        // The join has removed one or more lines. The first surviving sibling
+        // is now immediately below the anchor, even for a multi-line selection.
+        apply_list_edits(buffer, anchor + 1, edits);
+    }
+    buffer.end_user_action();
+    deleted
 }
 
 impl Ui {
@@ -571,31 +688,36 @@ impl Ui {
         if self.state.borrow().open.is_none() || self.buffer().has_selection() {
             return false;
         }
-        let cursor = self.buffer().iter_at_mark(&self.buffer().get_insert());
-        let mut line_start = self.buffer().iter_at_offset(cursor.offset());
+        let buffer = self.buffer();
+        let cursor = buffer.iter_at_mark(&buffer.get_insert());
+        let mut line_start = buffer.iter_at_offset(cursor.offset());
         line_start.set_line_offset(0);
-        let mut line_end = self.buffer().iter_at_offset(cursor.offset());
+        let mut line_end = buffer.iter_at_offset(cursor.offset());
         if !line_end.ends_line() {
             line_end.forward_to_line_end();
         }
-        let line = self.buffer().text(&line_start, &line_end, true);
-        let before_cursor = self.buffer().text(&line_start, &cursor, true);
+        let line = buffer.text(&line_start, &line_end, true);
+        let before_cursor = buffer.text(&line_start, &cursor, true);
         let Some(action) = markdown::list_enter(&line, before_cursor.len()) else {
             return false;
         };
         let line_offset = line_start.offset();
-        self.buffer().begin_user_action();
+        buffer.begin_user_action();
         match action {
-            ListEnter::Continue(text) => self.buffer().insert_at_cursor(&text),
+            ListEnter::Continue(text) => {
+                let first = cursor.line() + 1;
+                let edits = list_edits(&buffer, &line, first, ListChange::InsertItem);
+                apply_list_edits(&buffer, first, edits);
+                buffer.insert_at_cursor(&text);
+            }
             ListEnter::End(range) => {
                 let chars = |byte: usize| i32::try_from(line[..byte].chars().count()).unwrap_or(0);
-                let mut start = self.buffer().iter_at_offset(line_offset + chars(range.start));
-                let mut end = self.buffer().iter_at_offset(line_offset + chars(range.end));
-                self.buffer().delete(&mut start, &mut end);
+                let mut start = buffer.iter_at_offset(line_offset + chars(range.start));
+                let mut end = buffer.iter_at_offset(line_offset + chars(range.end));
+                buffer.delete(&mut start, &mut end);
             }
         }
-        self.buffer().end_user_action();
-        self.editor.scroll_mark_onscreen(&self.buffer().get_insert());
+        buffer.end_user_action();
         true
     }
 
@@ -1464,5 +1586,48 @@ impl Ui {
             self.check_open_note();
         }
         self.schedule_state_save();
+    }
+}
+
+#[cfg(test)]
+mod list_buffer_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn list_deletions_renumber_and_undo_restores_the_buffer() {
+        gtk::init().unwrap();
+        let buffer = gtk::TextBuffer::new(None);
+        buffer.set_enable_undo(true);
+        for (removed, joined) in [("", "19. dsd"), ("text", "19. dsdtext")] {
+            let original = format!("18.\n19. dsd\n{removed}\n21. next\n22. last");
+            buffer.set_text(&original);
+            buffer.place_cursor(&buffer.iter_at_line(2).unwrap());
+            assert!(backspace_in_list(&buffer));
+            assert_eq!(buffer_text(&buffer), format!("18.\n{joined}\n20. next\n21. last"));
+            buffer.undo();
+            assert_eq!(buffer_text(&buffer), original);
+        }
+
+        buffer.set_text("19. dsd\n20. delete\n21. delete\n22. next\n23.");
+        buffer.select_range(&buffer.iter_at_line(1).unwrap(), &buffer.iter_at_line(3).unwrap());
+        assert!(backspace_in_list(&buffer));
+        assert_eq!(buffer_text(&buffer), "19. dsd\n20. next\n21.");
+
+        let editor = gtk::TextView::builder().buffer(&buffer).build();
+        for original in ["19. prev\n20. example\n21. next\n22.", "19. prev\n\n21. next\n22."] {
+            buffer.set_text(original);
+            buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+            assert!(ctrl_delete_in_list(&editor));
+            assert!(buffer_text(&buffer).ends_with("\n20. next\n21."));
+            buffer.undo();
+            assert_eq!(buffer_text(&buffer), original);
+        }
+        buffer.set_text("19. prev\n\n20. next");
+        buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+        assert!(ctrl_delete_in_list(&editor));
+        assert_eq!(buffer_text(&buffer), "19. prev\n20. next");
+        buffer.place_cursor(&buffer.iter_at_offset(2));
+        assert!(!ctrl_delete_in_list(&editor));
     }
 }

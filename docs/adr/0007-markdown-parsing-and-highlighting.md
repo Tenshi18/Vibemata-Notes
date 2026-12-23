@@ -51,6 +51,8 @@ The source editor needs Markdown syntax highlighting, and the preview, tags, lin
     - an unchecked `[ ]` after a task;
     - the same indentation.
 
+    In a numbered list, `markdown::list_number_edits` advances the consecutive sibling numbers below the insertion, including an empty final item. It skips nested lines and stops at a blank line, a different delimiter, a numbering restart or the end of the list. When Backspace joins lines or removes a selection spanning lines, it closes gaps in the following ascending sibling numbers. At the start of a numbered line, Ctrl+Delete uses GTK word deletion and shifts the following items down to reuse the removed number. On an empty line between ascending numbered items it removes the line break and preserves the next marker. Repeated or decreasing numbers start a separate run. Each insertion or join and its number changes form one undo step.
+
     Enter on an empty item removes its marker. The decision is in the core, so both clients behave the same. The text reads as rendered but the file is untouched. Hidden characters are still saved, and copying a selection copies its full source, because a selection reveals every element it touches.
   - **Source:** all syntax is visible and dimmed.
 

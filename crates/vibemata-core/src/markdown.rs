@@ -287,11 +287,12 @@ pub enum ListEnter {
 }
 
 /// The list item marker at the start of a line: indent, bullet or number, at
-/// least one space, and an optional task marker with one space.
+/// least one space, and an optional task marker with one space. An empty
+/// numbered item can end immediately after the delimiter.
 struct ListPrefix<'a> {
     indent: &'a str,
-    /// `-`, `*`, `+`, or the next number with its delimiter (`2.`, `2)`).
-    next_marker: String,
+    number: Option<u64>,
+    delimiter: char,
     task: bool,
     /// Byte length of the whole prefix. All prefix characters are ASCII.
     len: usize,
@@ -300,8 +301,8 @@ struct ListPrefix<'a> {
 fn list_prefix(line: &str) -> Option<ListPrefix<'_>> {
     let rest = line.trim_start_matches([' ', '\t']);
     let indent = &line[..line.len() - rest.len()];
-    let (next_marker, marker_len) = match rest.chars().next()? {
-        bullet @ ('-' | '*' | '+') => (bullet.to_string(), 1),
+    let (number, delimiter, marker_len) = match rest.chars().next()? {
+        bullet @ ('-' | '*' | '+') => (None, bullet, 1),
         _ => {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             if !(1..=9).contains(&digits) {
@@ -309,12 +310,13 @@ fn list_prefix(line: &str) -> Option<ListPrefix<'_>> {
             }
             let delimiter = rest[digits..].chars().next().filter(|c| matches!(c, '.' | ')'))?;
             let number: u64 = rest[..digits].parse().ok()?;
-            (format!("{}{delimiter}", number + 1), digits + 1)
+            (Some(number), delimiter, digits + 1)
         }
     };
     let after_marker = &rest[marker_len..];
     let spaces = after_marker.len() - after_marker.trim_start_matches(' ').len();
-    if spaces == 0 {
+    let bare_number = number.is_some() && after_marker.is_empty();
+    if spaces == 0 && !bare_number {
         return None; // `-text`, `**bold**`, `---` and a lone `-` are not items.
     }
     let mut len = indent.len() + marker_len + spaces;
@@ -324,7 +326,7 @@ fn list_prefix(line: &str) -> Option<ListPrefix<'_>> {
     if task {
         len += body.len().min(4);
     }
-    Some(ListPrefix { indent, next_marker, task, len })
+    Some(ListPrefix { indent, number, delimiter, task, len })
 }
 
 /// Decides what Enter does in `line` with the cursor at byte offset `cursor`:
@@ -340,7 +342,88 @@ pub fn list_enter(line: &str, cursor: usize) -> Option<ListEnter> {
         return Some(ListEnter::End(0..line.len()));
     }
     let task = if prefix.task { "[ ] " } else { "" };
-    Some(ListEnter::Continue(format!("\n{}{} {task}", prefix.indent, prefix.next_marker)))
+    let number = prefix.number.map(|n| (n + 1).to_string()).unwrap_or_default();
+    Some(ListEnter::Continue(format!("\n{}{number}{} {task}", prefix.indent, prefix.delimiter)))
+}
+
+/// A digit-only replacement in the original lines following a list insertion.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListNumberEdit {
+    /// Zero for the line immediately after the current item.
+    pub following_index: usize,
+    /// Byte range within that line.
+    pub digits: Range<usize>,
+    pub replacement: String,
+}
+
+/// Whether deleting an empty line would join two numbered siblings.
+pub fn numbered_siblings(before: &str, after: &str) -> bool {
+    let (Some(left), Some(right)) = (list_prefix(before), list_prefix(after)) else { return false };
+    left.indent == right.indent && left.delimiter == right.delimiter
+        && matches!((left.number, right.number), (Some(a), Some(b)) if b > a)
+}
+
+/// How the line between the current item and the following items changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListChange {
+    InsertItem,
+    RemoveItem,
+    JoinLines,
+}
+
+/// Shift consecutive siblings after Enter. After joining lines, close gaps in
+/// the ascending run, stopping at a restart or a different kind of list.
+pub fn list_number_edits(
+    line: &str,
+    following: impl IntoIterator<Item = impl AsRef<str>>,
+    change: ListChange,
+) -> Vec<ListNumberEdit> {
+    let mut edits = Vec::new();
+    let Some(current) = list_prefix(line) else { return edits };
+    let Some(number) = current.number else { return edits };
+    let mut previous = number;
+    let mut replacement = match change {
+        ListChange::InsertItem => number + 2,
+        ListChange::RemoveItem => number,
+        ListChange::JoinLines => number + 1,
+    };
+    let start = current.indent.len();
+    for (following_index, text) in following.into_iter().enumerate() {
+        let line = text.as_ref();
+        let Some(rest) = line.strip_prefix(current.indent) else { break };
+        if rest.trim().is_empty() {
+            break;
+        }
+        if rest.starts_with([' ', '\t']) {
+            continue; // Nested list or continuation of a sibling.
+        }
+        let Some(item) = list_prefix(rest) else { break };
+        let Some(old) = item.number else { break };
+        if item.delimiter != current.delimiter {
+            break;
+        }
+        let continues = match change {
+            ListChange::InsertItem => old == previous + 1,
+            ListChange::RemoveItem | ListChange::JoinLines => old > previous,
+        };
+        if !continues {
+            break;
+        }
+        previous = old;
+        let target = replacement;
+        replacement += 1;
+        if target == old {
+            continue;
+        }
+        let width = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let padding = if rest.starts_with('0') { width } else { 0 };
+        edits.push(ListNumberEdit {
+            following_index,
+            digits: start..start + width,
+            replacement: format!("{target:0padding$}"),
+        });
+    }
+    edits
 }
 
 pub(crate) fn heading_level(level: HeadingLevel) -> u8 {
@@ -526,6 +609,85 @@ mod tests {
         assert_eq!(list_enter("- a", 1), None);
         for not_a_list in ["-", "---", "**b**", "text", "1.5 m", ""] {
             assert_eq!(list_enter(not_a_list, not_a_list.len()), None, "{not_a_list:?}");
+        }
+    }
+
+    #[test]
+    fn enter_at_line_end_shifts_the_empty_last_marker_too() {
+        let line = "5. five";
+        assert_eq!(list_enter(line, line.len()), Some(ListEnter::Continue("\n6. ".into())));
+        for last in ["7.", "7. "] {
+            let edits = list_number_edits(line, ["6. SEVEN", last], ListChange::InsertItem);
+            assert_eq!(edits, [
+                ListNumberEdit { following_index: 0, digits: 0..1, replacement: "7".into() },
+                ListNumberEdit { following_index: 1, digits: 0..1, replacement: "8".into() },
+            ]);
+        }
+    }
+
+    #[test]
+    fn backspace_closes_gaps_and_shrinks_two_digit_markers() {
+        let following = ["10. nine", "11. ten", "12.", "1. restart"];
+        let edits = list_number_edits("5. five", following, ListChange::JoinLines);
+        assert_eq!(edits, [
+            ListNumberEdit { following_index: 0, digits: 0..2, replacement: "6".into() },
+            ListNumberEdit { following_index: 1, digits: 0..2, replacement: "7".into() },
+            ListNumberEdit { following_index: 2, digits: 0..2, replacement: "8".into() },
+        ]);
+        for next in ["6. six", "1. restart", "7) different", "text", ""] {
+            assert!(list_number_edits("5. five", [next], ListChange::JoinLines).is_empty());
+        }
+    }
+
+    #[test]
+    fn removing_an_item_reuses_its_number_without_a_previous_sibling() {
+        let following = ["10. ten", "11.", "1. restart"];
+        let edits = list_number_edits("9. nine", following, ListChange::RemoveItem);
+        assert_eq!(edits, [
+            ListNumberEdit { following_index: 0, digits: 0..2, replacement: "9".into() },
+            ListNumberEdit { following_index: 1, digits: 0..2, replacement: "10".into() },
+        ]);
+    }
+
+    #[test]
+    fn joining_lines_repairs_a_gap_after_consecutive_items() {
+        let following = ["18.", "19. dsd", "21. next", "22. last", "1. restart"];
+        let edits = list_number_edits("17. asg", following, ListChange::JoinLines);
+        assert_eq!(edits, [
+            ListNumberEdit { following_index: 2, digits: 0..2, replacement: "20".into() },
+            ListNumberEdit { following_index: 3, digits: 0..2, replacement: "21".into() },
+        ]);
+    }
+
+    #[test]
+    fn repeated_backspace_keeps_the_remaining_items_consecutive() {
+        let mut lines = Vec::from(["6. six", "7. seven", "8. eight", "9. nine", "10."].map(String::from));
+        let expected: [&[&str]; 4] = [
+            &["6. seven", "7. eight", "8. nine", "9."],
+            &["6. eight", "7. nine", "8."],
+            &["6. nine", "7."],
+            &["6."],
+        ];
+        for remaining in expected {
+            // The editor passes only the lines after the erased item.
+            lines.remove(0);
+            for edit in list_number_edits("5. five", &lines, ListChange::JoinLines) {
+                lines[edit.following_index].replace_range(edit.digits, &edit.replacement);
+            }
+            assert_eq!(lines.as_slice(), remaining);
+        }
+    }
+
+    #[test]
+    fn renumbering_skips_children_and_preserves_task_text_and_restarts() {
+        let following = ["     1) child", "  9) [x] β", "  10) γ", "  1) restart"];
+        let edits = list_number_edits("  8) α", following, ListChange::InsertItem);
+        assert_eq!(edits, [
+            ListNumberEdit { following_index: 1, digits: 2..3, replacement: "10".into() },
+            ListNumberEdit { following_index: 2, digits: 2..4, replacement: "11".into() },
+        ]);
+        for boundary in ["", "text", "- item", "2.5 m", "2) other", "1. restart"] {
+            assert!(list_number_edits("1. item", [boundary, "2. separate"], ListChange::InsertItem).is_empty());
         }
     }
 
