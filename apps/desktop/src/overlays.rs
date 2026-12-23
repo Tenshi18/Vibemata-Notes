@@ -139,6 +139,12 @@ impl Overlays {
         move || !shared.reposition_pending.get()
     }
 
+    pub fn invalidate_positions(&self) {
+        self.shared.tasks.borrow_mut().clear();
+        self.shared.bullet_markers.borrow_mut().clear();
+        self.shared.shown_markers.borrow_mut().clear();
+    }
+
     /// Shows exactly `overlays` (those in the window), reusing pooled widgets.
     pub fn set(&self, overlays: &[Overlay]) {
         let mut tasks = Vec::new();
@@ -153,8 +159,8 @@ impl Overlays {
         }
         self.shared.tasks.replace(tasks);
         self.shared.bullet_markers.replace(bullet_markers);
-        // Place them now (right for unchanged lines), and again after layout.
-        self.shared.reposition();
+        // Tag changes invalidate line geometry. Query it after layout, never
+        // synchronously in the middle of a restyle.
         Shared::schedule_reposition(&self.shared);
     }
 }
@@ -239,7 +245,8 @@ impl Shared {
         }
         let started = std::time::Instant::now();
         let (from, to) = self.window();
-        let in_window = |range: &Range<i32>| range.end >= from && range.start <= to;
+        let length = self.editor.buffer().char_count();
+        let in_window = |range: &Range<i32>| range.end <= length && range.end >= from && range.start <= to;
         let tasks: Vec<Task> = self.tasks.borrow().iter().filter(|task| in_window(&task.cover)).cloned().collect();
         let bullet_markers: Vec<Range<i32>> =
             self.bullet_markers.borrow().iter().filter(|marker| in_window(marker)).cloned().collect();
