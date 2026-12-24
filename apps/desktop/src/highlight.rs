@@ -431,8 +431,22 @@ impl Highlighter {
 
     /// Switches between live preview (markup hidden away from the cursor) and source.
     pub fn set_live(&self, buffer: &gtk::TextBuffer, live: bool) {
-        self.live.set(live);
+        if self.live.replace(live) == live {
+            return;
+        }
+        // Retiring preview widgets must precede changing the visible text.
+        // Scrolling can force layout, so wait for the new layout to settle.
+        // Keep the direction of the selection. Only restore it synchronously,
+        // so a click or keystroke before the next frame always wins.
+        let (insert, bound) = selection_marks(buffer);
+        self.overlays.clear();
         self.update_hidden(buffer, true);
+        if selection_marks(buffer) != (insert, bound) {
+            buffer.select_range(&buffer.iter_at_offset(insert), &buffer.iter_at_offset(bound));
+        }
+        if self.editor.is_mapped() && buffer.char_count() > 0 {
+            self.overlays.scroll_after_layout();
+        }
     }
 
     /// Conceals each piece of syntax whose element the cursor or selection does
@@ -441,7 +455,11 @@ impl Highlighter {
     /// checkboxes and bullets drawn over the text.
     pub fn update_hidden(&self, buffer: &gtk::TextBuffer, force: bool) {
         let live = self.live.get();
-        let (from, to) = selection(buffer);
+        if !live && !force {
+            return; // Cursor movement in Source cannot change visibility.
+        }
+        let (insert, bound) = selection_marks(buffer);
+        let (from, to) = (insert.min(bound), insert.max(bound));
         // Neither is borrowed across the GTK calls below.
         let concealed = self.concealed.take();
         let previous = self.shown.take();
@@ -504,13 +522,16 @@ impl Highlighter {
             .collect();
         self.concealed.replace(concealed);
         self.shown.replace(shown);
-        crate::profile::time("    overlays", || self.overlays.set(&overlays));
+        if live {
+            crate::profile::time("    overlays", || self.overlays.set(&overlays));
+        }
     }
 
     /// Re-parses the whole buffer and replaces all style tags, including concealed
     /// syntax. Changes tags only, never text, so it does not emit `changed` or touch
     /// undo.
     pub fn apply(&self, buffer: &gtk::TextBuffer) {
+        self.overlays.invalidate_positions();
         let (start, end) = buffer.bounds();
         let text = buffer.text(&start, &end, true);
         let spans = crate::profile::time("  parse", || markdown::highlight(&text));
@@ -570,11 +591,11 @@ impl Highlighter {
     }
 }
 
-/// Character offsets of the selection, or the cursor twice if nothing is selected.
-fn selection(buffer: &gtk::TextBuffer) -> (i32, i32) {
+/// Character offsets in GTK's select_range order, including backward selections.
+fn selection_marks(buffer: &gtk::TextBuffer) -> (i32, i32) {
     let insert = buffer.iter_at_mark(&buffer.get_insert()).offset();
     let bound = buffer.iter_at_mark(&buffer.selection_bound()).offset();
-    (insert.min(bound), insert.max(bound))
+    (insert, bound)
 }
 
 /// A span in GTK character offsets.

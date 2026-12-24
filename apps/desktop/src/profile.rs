@@ -7,7 +7,9 @@ use std::time::Instant;
 /// GTK aborts on an invalid line index, before Rust can report a panic.
 /// Print the call stack at the warning without logging any editor contents.
 pub fn trace_gtk_index_errors() {
-    if std::env::var_os("VIBEMATA_TRACE_GTK").is_none() {
+    let enabled = std::env::var_os("VIBEMATA_TRACE_GTK")
+        .map_or(cfg!(debug_assertions), |value| value != "0");
+    if !enabled {
         return;
     }
     gtk::glib::log_set_writer_func(|level, fields| {
