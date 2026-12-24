@@ -1,9 +1,9 @@
 # AI settings, OCR and chat roadmap
 
-**Next implementation — single-image OCR (phase 2).** Desktop model discovery
-successfully listed the local model on Basalt over the tailnet. The next step
-is to send a user-selected image to a vision-capable model and review the
-Markdown response.
+**Current work — review and save image OCR (phase 4).** Single-image
+recognition has merged. Verify the review workflow with plain and encrypted
+vaults before starting multi-page PDFs (phase 3). PDF page references and
+per-page review follow the renderer.
 
 This is the proposed desktop delivery order. Keep shared logic in the Rust core
 so Android can reuse it. Check a box when the work exists and mark a phase
@@ -46,16 +46,16 @@ status changes. Record architectural decisions in the [ADRs](adr/).
 - [ ] Turn networking off and confirm discovery is blocked. Check that
   connection history exposes no credentials.
 
-## 2. Single-image OCR — planned
+## 2. Single-image OCR — in progress
 
 **Depends on** phase 1 and a vision-capable endpoint.
 
-- [ ] Add a core vision request through the gate. Start with an OpenAI-compatible
+- [x] Add a core vision request through the gate. Start with an OpenAI-compatible
   multimodal chat completion and verify the request format against vLLM.
-- [ ] Let the user select an image, see the destination and start recognition
+- [x] Let the user select an image, see the destination and start recognition
   with the saved OCR model. Skip model selection during import. If settings
   are missing, link directly to AI & Models.
-- [ ] Show the Markdown result in memory. Bound input and response sizes,
+- [x] Show the Markdown result in memory. Bound input and response sizes,
   keep editing responsive and support cancellation and retry.
 
 **Acceptance check.** Recognize a multilingual image with a heading and list
@@ -63,6 +63,23 @@ using both inherited and separate OCR settings. Verify only the selected image
 and OCR prompt go to the intended endpoint. A text-only model, timeout or
 malformed response must produce a useful error without writing a note or
 trying a different model.
+
+## 4. Review and save OCR imports — in progress
+
+**Depends on** phase 2 for images and phase 3 for PDFs.
+
+- [x] Provide editable Markdown and live preview for images.
+- [x] Show recognized Markdown tables inline, edit cells and insert rows or columns.
+- [ ] Verify headings, lists, tables, formulas, captions and reading order with real scans.
+- [x] Choose a note name and folder. Optionally retain and embed the source image. Open it from the saved note.
+- [ ] Add PDF source and page references after phase 3.
+- [x] Organize imports by folder and optional topic tag. Store ordinary Markdown
+  and image attachments that remain usable offline.
+
+**Acceptance check.** Correct an OCR error and save to both plain and encrypted
+vaults. Reopen offline and verify the correction, links and attachment choice.
+Cancel an import and simulate a filename conflict or failed save. Preserve
+existing files and keep unsaved results available for retry while unlocked.
 
 ## 3. Multi-page PDFs — planned
 
@@ -78,22 +95,6 @@ trying a different model.
 **Acceptance check.** Interrupt a multi-page scan, retry a failed middle page
 and verify the result has no duplicates or reordered pages. Clearly identify
 missing pages. Check cleanup on cancellation, lock, exit and restart after a crash.
-
-## 4. Review and save OCR imports — planned
-
-**Depends on** phase 2 for images and phase 3 for PDFs.
-
-- [ ] Provide editable Markdown and preview. Preserve headings, lists, tables,
-  formulas, captions and reading order where possible.
-- [ ] Let the user choose a note name and folder, optionally retain the original
-  as an attachment and link the note to its source and pages.
-- [ ] Support collections or topics for imported sources. Keep originals and
-  derived notes usable without AI.
-
-**Acceptance check.** Correct an OCR error and save to both plain and encrypted
-vaults. Reopen offline and verify the correction, links and attachment choice.
-Cancel an import and simulate a filename conflict or failed save. Preserve
-existing files and keep unsaved results available for retry while unlocked.
 
 ## 5. Chat — planned
 

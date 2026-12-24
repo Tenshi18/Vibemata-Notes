@@ -22,6 +22,7 @@ mod overlays;
 mod profile;
 mod sidebar;
 mod switcher;
+mod table_preview;
 mod workspace;
 
 use std::cell::{Cell, RefCell};
@@ -218,7 +219,10 @@ fn build_window(app: &adw::Application) {
     editor_overlay.add_overlay(&cover);
     let editor_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     editor_pane.append(&banner);
+    let style_manager = adw::StyleManager::default();
+    let highlighter = Highlighter::new(&editor, style_manager.is_dark(), true);
     editor_pane.append(&editor_overlay);
+    editor_pane.append(&highlighter.source_image);
 
     let persistence = Persistence::load();
     let saved_window = persistence.app().window;
@@ -311,9 +315,6 @@ fn build_window(app: &adw::Application) {
     }
     let last_vault = persistence.app().recent_vaults.first().cloned();
 
-    let style_manager = adw::StyleManager::default();
-    let highlighter = Highlighter::new(&editor, style_manager.is_dark(), true);
-
     let ui = Rc::new(Ui {
         security,
         ai: ai::Ai::default(),
@@ -343,6 +344,12 @@ fn build_window(app: &adw::Application) {
     ui.setup_security(app);
     ui.setup_layout(app);
     ui.setup_ai();
+    let weak = Rc::downgrade(&ui);
+    ui.highlighter.source_image.connect_button_clicked(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.view_ocr_source();
+        }
+    });
     save_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| {
@@ -359,6 +366,9 @@ fn build_window(app: &adw::Application) {
     keys.connect_key_pressed({
         let ui = Rc::clone(&ui);
         move |_, key, _, modifiers| {
+            if !ui.editor.has_focus() {
+                return glib::Propagation::Proceed;
+            }
             let mods = modifiers & gtk::accelerator_get_default_mod_mask();
             let handled = match key {
                 gdk::Key::Return | gdk::Key::KP_Enter if mods.is_empty() => ui.enter_in_list(),
@@ -649,6 +659,7 @@ impl Ui {
     /// while it is shown.
     fn new_buffer(self: &Rc<Self>) -> gtk::TextBuffer {
         let buffer = gtk::TextBuffer::new(Some(&self.blank.tag_table()));
+        self.highlighter.watch_selection(&buffer);
         buffer.set_enable_undo(true);
         let weak = Rc::downgrade(self);
         buffer.connect_changed(move |buffer| {
@@ -1124,6 +1135,9 @@ impl Ui {
             self.toast("Finish the vault operation or unlock to review unsaved notes before closing.");
             return glib::Propagation::Stop;
         }
+        if self.reviewing_ocr() {
+            return glib::Propagation::Stop;
+        }
         if !self.state.borrow().close_confirmed && !self.unsaved_notes().is_empty() {
             let ui = Rc::clone(self);
             self.confirm_unsaved("Save Changes Before Closing?", move || {
@@ -1212,6 +1226,10 @@ impl Ui {
             self.toast("Unlock the original vault to recover your edits.");
             return;
         }
+        let switching = self.state.borrow().vault.is_some();
+        if switching && self.reviewing_ocr() {
+            return;
+        }
         // Subscribe before scanning so no changes are missed.
         let (sender, receiver) = async_channel::unbounded();
         let watcher = match VaultWatcher::start(&vault, move |changes| {
@@ -1230,6 +1248,9 @@ impl Ui {
                 return;
             }
         };
+        if switching {
+            self.close_ocr();
+        }
         let issues = vault.issues().len();
         let generation = self.security.next_generation();
         let title = vault
@@ -1805,6 +1826,33 @@ mod list_buffer_tests {
             assert_eq!(buffer.is_modified(), modified);
         }
         buffer.disconnect(handler);
+
+        let table = "| Stock | Price |\n| --- | --- |\n|  |  |\n| ABC | 12 |\n";
+        buffer.set_text(table);
+        highlighter.apply(buffer);
+        buffer.select_range(&buffer.iter_at_offset(1), &buffer.end_iter());
+        assert!(editor.has_css_class("md-grid-selection"));
+        buffer.move_mark(&buffer.selection_bound(), &buffer.iter_at_offset(1));
+        assert!(!editor.has_css_class("md-grid-selection"));
+        buffer.move_mark(&buffer.selection_bound(), &buffer.end_iter());
+        assert!(editor.has_css_class("md-grid-selection"));
+        highlighter.update_hidden(buffer, false);
+        assert!(!visible().contains("Stock"));
+        assert!(!visible().contains("ABC"));
+        assert!(editor.has_css_class("md-grid-selection"));
+        highlighter.set_live(buffer, false);
+        assert!(!editor.has_css_class("md-grid-selection"));
+        highlighter.set_live(buffer, true);
+        assert!(editor.has_css_class("md-grid-selection"));
+        assert!(table_preview::delete_selection(buffer));
+        highlighter.apply(buffer);
+        assert_eq!(buffer_text(buffer), "| Stock | Price |\n| --- | --- |\n");
+        assert!(!editor.has_css_class("md-grid-selection"));
+        assert!(!visible().contains("Stock"));
+        buffer.undo();
+        highlighter.apply(buffer);
+        highlighter.set_live(buffer, false);
+        assert_eq!(visible().as_str(), table);
         window.close();
     }
 }

@@ -1,7 +1,7 @@
 //! Non-modal single-image OCR window. Reads a user-selected image with bounded
 //! memory, shows the saved Document OCR destination before sending, runs
 //! recognition through the shared core network gate on a worker thread and keeps
-//! the Markdown result in memory without modifying the vault.
+//! the Markdown result in memory until the user explicitly saves a new note.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -16,6 +16,9 @@ use zeroize::Zeroizing;
 
 use crate::{Ui, ai, keyring};
 
+mod review;
+use review::Review;
+
 pub(super) struct OcrWindow {
     window: adw::Window,
     toasts: adw::ToastOverlay,
@@ -24,6 +27,7 @@ pub(super) struct OcrWindow {
     choose_button: gtk::Button,
     recognize_button: gtk::Button,
     cancel_button: gtk::Button,
+    destination_card: gtk::Box,
     destination_action: gtk::Button,
     destination_primary: gtk::Label,
     destination_secondary: gtk::Label,
@@ -39,7 +43,9 @@ pub(super) struct OcrWindow {
     error_body: gtk::Label,
     error_retry: gtk::Button,
     truncated_banner: adw::Banner,
-    result_buffer: gtk::TextBuffer,
+    review: Review,
+    reviewing: Cell<bool>,
+    saving: Cell<bool>,
     selected: RefCell<Option<Arc<OcrImage>>>,
     active_cancel: RefCell<Option<Arc<AtomicBool>>>,
     settings_ready: Cell<bool>,
@@ -49,6 +55,51 @@ pub(super) struct OcrWindow {
 }
 
 impl Ui {
+    pub(super) fn view_ocr_source(self: &Rc<Self>) {
+        let (vault, path) = {
+            let state = self.state.borrow();
+            let (Some(vault), Some(note)) = (&state.vault, &state.open) else { return };
+            (vault.clone(), note.path.clone())
+        };
+        let name = self.highlighter.source_image.title().to_string();
+        let generation = self.security.generation.get();
+        let ui = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let filename = name.clone();
+            let note = path.clone();
+            let result = gio::spawn_blocking(move || vault.read_ocr_source(&note, &filename)).await;
+            if generation != ui.security.generation.get()
+                || ui.state.borrow().open.as_ref().is_none_or(|open| open.path != path)
+                || ui.highlighter.source_image.title().as_str() != name
+            {
+                return;
+            }
+            let image = match result {
+                Ok(Ok(image)) => image,
+                Ok(Err(reason)) => return ui.toast(reason),
+                Err(_) => return ui.toast("Could not read the source image."),
+            };
+            let Ok(texture) = gdk::Texture::from_bytes(&glib::Bytes::from(image.bytes())) else {
+                return ui.toast("The source image could not be decoded.");
+            };
+            let picture = gtk::Picture::builder()
+                .paintable(&texture)
+                .can_shrink(true)
+                .content_fit(gtk::ContentFit::Contain)
+                .build();
+            let toolbar = adw::ToolbarView::new();
+            toolbar.add_top_bar(&adw::HeaderBar::new());
+            toolbar.set_content(Some(&picture));
+            let dialog = adw::Dialog::builder()
+                .title(name)
+                .content_width(960)
+                .content_height(720)
+                .child(&toolbar)
+                .build();
+            dialog.present(Some(&ui.window));
+        });
+    }
+
     pub(super) fn open_ocr(self: &Rc<Self>) {
         let existing = self.ai.ocr.borrow().clone();
         if let Some(ocr) = existing {
@@ -67,6 +118,16 @@ impl Ui {
         if let Some(ocr) = existing {
             ocr.reload_settings();
         }
+    }
+
+    pub(super) fn reviewing_ocr(&self) -> bool {
+        let existing = self.ai.ocr.borrow().clone();
+        if let Some(ocr) = existing.filter(|ocr| ocr.reviewing.get()) {
+            ocr.window.present();
+            ocr.toasts.add_toast(adw::Toast::new("Save or discard this import before continuing."));
+            return true;
+        }
+        false
     }
 
     pub(super) fn close_ocr(&self) {
@@ -255,46 +316,7 @@ impl OcrWindow {
             .use_markup(false)
             .revealed(false)
             .build();
-        let result_caption = gtk::Label::builder()
-            .label("Markdown result (in memory — not saved as a note)")
-            .css_classes(["dim-label", "caption"])
-            .hexpand(true)
-            .xalign(0.0)
-            .build();
-        let copy_button = gtk::Button::with_label("Copy Markdown");
-        copy_button.add_css_class("flat");
-        let result_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        result_bar.append(&result_caption);
-        result_bar.append(&copy_button);
-
-        let result_buffer = gtk::TextBuffer::new(None);
-        let result_view = gtk::TextView::builder()
-            .buffer(&result_buffer)
-            .editable(false)
-            .cursor_visible(true)
-            .wrap_mode(gtk::WrapMode::WordChar)
-            .monospace(true)
-            .left_margin(16)
-            .right_margin(16)
-            .top_margin(14)
-            .bottom_margin(14)
-            .build();
-        let result_scroll = gtk::ScrolledWindow::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .css_classes(["card"])
-            .child(&result_view)
-            .build();
-        let result_page = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-        result_page.append(&truncated_banner);
-        result_page.append(&result_bar);
-        result_page.append(&result_scroll);
-        stack.add_named(&result_page, Some("result"));
+        let review = Review::new(&stack, &truncated_banner);
         stack.set_visible_child_name("empty");
 
         let body = gtk::Box::builder()
@@ -318,14 +340,15 @@ impl OcrWindow {
 
         let window = adw::Window::builder()
             .title("Image OCR")
-            .default_width(700)
-            .default_height(640)
+            .default_width(1000)
+            .default_height(820)
             .content(&toolbar)
             .build();
         if let Some(app) = ui.window.application() {
             window.set_application(Some(&app));
         }
 
+        ui.track_activity(&window);
         let ocr = Rc::new(Self {
             window: window.clone(),
             toasts,
@@ -334,6 +357,7 @@ impl OcrWindow {
             choose_button: choose_button.clone(),
             recognize_button: recognize_button.clone(),
             cancel_button: cancel_button.clone(),
+            destination_card,
             destination_action: destination_action.clone(),
             destination_primary,
             destination_secondary,
@@ -349,7 +373,9 @@ impl OcrWindow {
             error_body,
             error_retry: error_retry.clone(),
             truncated_banner,
-            result_buffer,
+            review,
+            reviewing: Cell::new(false),
+            saving: Cell::new(false),
             selected: RefCell::default(),
             active_cancel: RefCell::default(),
             settings_ready: Cell::new(false),
@@ -358,43 +384,48 @@ impl OcrWindow {
             image_generation: Cell::new(0),
         });
 
-        choose_button.connect_clicked({
-            let ocr = Rc::clone(&ocr);
-            move |_| ocr.choose_image()
+        let weak = Rc::downgrade(&ocr);
+        choose_button.connect_clicked(move |_| {
+            if let Some(ocr) = weak.upgrade() {
+                ocr.choose_image();
+            }
         });
-        recognize_button.connect_clicked({
-            let ocr = Rc::clone(&ocr);
-            move |_| ocr.start_recognition()
-        });
-        error_retry.connect_clicked({
-            let ocr = Rc::clone(&ocr);
-            move |_| ocr.start_recognition()
-        });
-        cancel_button.connect_clicked({
-            let ocr = Rc::clone(&ocr);
-            move |_| ocr.cancel_recognition()
+        for button in [&recognize_button, &error_retry] {
+            let weak = Rc::downgrade(&ocr);
+            button.connect_clicked(move |_| {
+                if let Some(ocr) = weak.upgrade() {
+                    ocr.start_recognition();
+                }
+            });
+        }
+        let weak = Rc::downgrade(&ocr);
+        cancel_button.connect_clicked(move |_| {
+            if let Some(ocr) = weak.upgrade() {
+                ocr.cancel_recognition();
+            }
         });
         for button in [&destination_action, &error_settings] {
-            let ocr = Rc::clone(&ocr);
+            let weak = Rc::downgrade(&ocr);
             button.connect_clicked(move |_| {
-                if let Some(ui) = ocr.ui.upgrade() {
+                if let Some(ocr) = weak.upgrade()
+                    && let Some(ui) = ocr.ui.upgrade()
+                {
                     ui.open_ai_settings(&ocr.window);
                 }
             });
         }
-        copy_button.connect_clicked({
-            let ocr = Rc::clone(&ocr);
-            move |_| {
-                let text = ocr
-                    .result_buffer
-                    .text(&ocr.result_buffer.start_iter(), &ocr.result_buffer.end_iter(), true);
-                ocr.window.clipboard().set_text(&text);
-                ocr.toasts.add_toast(adw::Toast::new("Markdown copied to clipboard."));
-            }
-        });
+        ocr.connect_review();
         window.connect_close_request({
-            let ocr = Rc::clone(&ocr);
+            let weak = Rc::downgrade(&ocr);
             move |_| {
+                let Some(ocr) = weak.upgrade() else { return glib::Propagation::Proceed };
+                if ocr.saving.get() {
+                    return glib::Propagation::Stop;
+                }
+                if ocr.reviewing.get() {
+                    ocr.confirm_discard(true);
+                    return glib::Propagation::Stop;
+                }
                 ocr.cleanup();
                 if let Some(ui) = ocr.ui.upgrade() {
                     let _ = ui.ai.ocr.borrow_mut().take();
@@ -450,15 +481,24 @@ impl OcrWindow {
         let has_image = self.selected.borrow().is_some();
         let ready = self.settings_ready.get();
         let busy = self.busy.get();
+        let reviewing = self.reviewing.get();
+        self.destination_card.set_visible(!reviewing);
+        self.image_card.set_visible(has_image && !reviewing);
+        self.choose_button.set_visible(!reviewing);
         self.choose_button.set_sensitive(!busy);
-        self.recognize_button.set_visible(!busy);
+        if reviewing {
+            self.window.set_title(Some(&format!("Review — {}", self.image_name.text())));
+        } else {
+            self.window.set_title(Some("Image OCR"));
+        }
+        self.recognize_button.set_visible(!busy && !reviewing);
         self.recognize_button.set_sensitive(!busy && ready && has_image);
         self.cancel_button.set_visible(busy);
         self.error_retry.set_sensitive(!busy && ready && has_image);
     }
 
     fn choose_image(self: &Rc<Self>) {
-        if self.busy.get() {
+        if self.busy.get() || self.reviewing.get() {
             return;
         }
         let images = gtk::FileFilter::new();
@@ -480,8 +520,13 @@ impl OcrWindow {
             .default_filter(&images)
             .build();
         let ocr = Rc::clone(self);
+        let generation = self.image_generation.get();
         glib::spawn_future_local(async move {
-            match chooser.open_future(Some(&ocr.window)).await {
+            let result = chooser.open_future(Some(&ocr.window)).await;
+            if generation != ocr.image_generation.get() {
+                return;
+            }
+            match result {
                 Ok(file) => match file.path() {
                     Some(path) => ocr.load_image(path),
                     None => ocr.show_error("Image Unavailable", "Choose a local image file."),
@@ -493,7 +538,7 @@ impl OcrWindow {
     }
 
     fn load_image(self: &Rc<Self>, path: std::path::PathBuf) {
-        if self.busy.get() {
+        if self.busy.get() || self.reviewing.get() {
             return;
         }
         let name = path
@@ -529,7 +574,6 @@ impl OcrWindow {
                         }
                     }
                     ocr.image_card.set_visible(true);
-                    ocr.result_buffer.set_text("");
                     ocr.truncated_banner.set_revealed(false);
                     ocr.recognize_button.set_label("Recognize");
                     ocr.empty_page.set_title("Ready to Recognize");
@@ -544,7 +588,6 @@ impl OcrWindow {
                     ocr.thumbnail.set_paintable(None::<&gdk::Paintable>);
                     ocr.thumbnail.set_visible(false);
                     ocr.image_card.set_visible(false);
-                    ocr.result_buffer.set_text("");
                     ocr.truncated_banner.set_revealed(false);
                     ocr.show_error("Could Not Load Image", reason);
                     ocr.update_controls();
@@ -554,7 +597,7 @@ impl OcrWindow {
     }
 
     fn start_recognition(self: &Rc<Self>) {
-        if self.busy.get() {
+        if self.busy.get() || self.reviewing.get() {
             return;
         }
         self.reload_settings();
@@ -578,10 +621,11 @@ impl OcrWindow {
 
         let run_id = self.generation.get().wrapping_add(1);
         self.generation.set(run_id);
+        // Ignore an older file read even if it completes after recognition.
+        self.image_generation.set(self.image_generation.get().wrapping_add(1));
         let active = Arc::new(AtomicBool::new(true));
         self.active_cancel.replace(Some(Arc::clone(&active)));
         self.busy.set(true);
-        self.result_buffer.set_text("");
         self.truncated_banner.set_revealed(false);
         self.cancel_button.set_sensitive(true);
         self.loading_title.set_text(&format!("Recognizing with {}…", provider.model.trim()));
@@ -621,7 +665,8 @@ impl OcrWindow {
 
             match result {
                 Ok(output) => {
-                    ocr.result_buffer.set_text(&output.markdown);
+                    ocr.reviewing.set(true);
+                    ocr.review.buffer.set_text(&output.markdown);
                     ocr.truncated_banner.set_revealed(output.truncated);
                     ocr.stack.set_visible_child_name("result");
                 }
@@ -661,14 +706,17 @@ impl OcrWindow {
         }
         self.busy.set(false);
         self.spinner.set_spinning(false);
+        self.reviewing.set(false);
+        self.saving.set(false);
+        self.review.clear();
+        self.image_name.set_text("");
         self.selected.replace(None);
         self.thumbnail.set_paintable(None::<&gdk::Paintable>);
-        self.result_buffer.set_text("");
     }
 
     fn close(&self) {
         self.cleanup();
-        self.window.close();
+        self.window.destroy();
     }
 }
 

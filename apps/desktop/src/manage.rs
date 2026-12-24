@@ -26,7 +26,7 @@ impl Ui {
         self.state.borrow().open.as_ref().map(|open| Item::Note(open.path.clone()))
     }
 
-    fn creation_folder(&self) -> FolderPath {
+    pub(super) fn creation_folder(&self) -> FolderPath {
         if self.layout.sidebar_visible() {
             return self.sidebar.selected_folder();
         }

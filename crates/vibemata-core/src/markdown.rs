@@ -9,6 +9,8 @@ use std::ops::Range;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
 mod code;
+mod tables;
+pub use tables::{Table, TableAlignment, TableEdit, escape_cell, edit_table_axis};
 
 /// What a highlighted range of source text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,12 +157,24 @@ impl Open {
 /// Returns styled ranges for `text`, outer elements before the ones nested in them.
 /// A leading byte-order mark is skipped; offsets still refer to `text`.
 pub fn highlight(text: &str) -> Vec<Span> {
+    parse_spans(text, |_, _| {})
+}
+
+/// Collect spreadsheet previews from the same events used for editor styling.
+pub fn highlight_with_tables(text: &str) -> (Vec<Span>, Vec<Table>) {
+    let mut tables = tables::Collector::default();
+    let spans = parse_spans(text, |event, range| tables.push(event, range));
+    (spans, tables.finish())
+}
+
+fn parse_spans(text: &str, mut observe: impl FnMut(&Event<'_>, Range<usize>)) -> Vec<Span> {
     let offset = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
     let source = &text[offset..];
     let mut spans = Spans { list: Vec::new(), offset };
     let mut stack: Vec<Open> = Vec::new();
 
     for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
+        observe(&event, (range.start + offset)..(range.end + offset));
         match event {
             Event::Start(tag) => {
                 if let Some(parent) = stack.last_mut() {

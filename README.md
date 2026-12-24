@@ -35,9 +35,28 @@ Drag a note or folder onto a folder to move it. Pause over a collapsed folder to
 
 Use the arrows beside Save to undo (**Ctrl+Z**) or redo (**Ctrl+Shift+Z** or **Ctrl+Y**) editor changes. In narrow windows, these actions are in the workspace menu. Each unsaved note retains its own history while you switch notes.
 
+### Spreadsheet preview
+
+In **Live Preview**, click a cell in a Markdown pipe table to edit it directly, both in notes and in OCR review. If you move the document caret onto a table header or row with the keyboard, typing opens the nearest cell for editing. The **Row** and **Column** controls follow the active cell. Hover over a **+** to see a line where the new row or column will go.
+
+- **Row** — on the left, click the plus at the top or bottom of the active row to insert above or below. To insert between rows 2 and 3, click row 2, then the lower plus.
+- **Column** — above the table, click the plus at the left or right boundary of the active column to insert on that side.
+- **Multiple rows** — drag in either table margin to select rows, then press **Delete** or **Backspace**. A single click in the margin ends cell editing. Partial rows count as whole rows. Selecting the entire table removes it. **Ctrl+Z** restores the selection’s contents in one step.
+- **Single row or column** — click a cell, then right-click inside it and choose **Delete Row** or **Delete Column**. Deleting the header promotes the first data row. The last column and a lone header are protected.
+- **Keyboard** — press **Alt+Shift** with an arrow key to insert in that direction. **Tab** and **Shift+Tab** move between cells. Tab in the final cell adds a row. **Enter** and **Shift+Enter** move down and up in the same column.
+
+Right-click the active cell for insertion commands. Changes update the Markdown as you type. **Esc** restores the cell’s original text and **Ctrl+Z** undoes an insertion. Formulas display literally.
+
+```markdown
+| Product | Quantity | Price |
+| :------ | -------: | ----: |
+| Tea     |        2 |  3.50 |
+| Coffee  |        1 |  6.00 |
+```
+
 ## AI and model settings
 
-Open **Workspace Menu → AI & Models**. Network access, Chat and Document OCR start off. This stage provides configuration and model discovery. Document import and chat are still in development.
+Open **Workspace Menu → AI & Models**. Network access, Chat and Document OCR start off.
 
 1. Enable network access and enter your OpenAI-compatible API base under **Main model**, including the API prefix such as `https://basalt.example/v1`. Use the address reachable from the device running Notes.
 2. Leave the key blank for a server without authentication. Saving a key requires a Linux Secret Service provider. To remove an existing key, disable **Use saved API key**, leave the replacement field blank and save.
@@ -45,6 +64,12 @@ Open **Workspace Menu → AI & Models**. Network access, Chat and Document OCR s
 4. Enter a model ID manually or click **Test & List Models**, choose an ID and click **Use Model**. Tests use the current form, including unsaved changes. Only the model list is requested. Click **Save** to keep your choices.
 
 Private mode includes loopback, LAN and Tailscale addresses. Approve plain HTTP separately for each endpoint if needed. A configured proxy is used unless you explicitly select bypass for a provider. You can review recent attempts under **Connection history**.
+
+To recognize text from a single image (PNG, JPEG, WebP or GIF, up to 10 MiB), open **Workspace Menu → Image OCR…**. Choose an image, verify the displayed destination and saved OCR model, and click **Recognize**. Recognition runs in a non-modal window so you can keep editing notes, supports cancellation and retry, and keeps the Markdown result in memory until you save.
+
+Correct the Markdown directly or turn on **Live Preview**. Choose **Save as Note…** to select a name and existing folder, add an optional topic such as `study/history`, and optionally attach the original image. Saving creates a new note and opens it. The image copy sits beside the note with a relative Markdown image embed. Click **View Image** below the note to see it, including for older `[Source image](<stock.source.jpeg>)` links. The sidebar lists notes and folders only. In an encrypted vault, attachments are stored as encrypted objects. Review and saving work offline in plain and unlocked encrypted vaults.
+
+Cancel returns to review. If a name conflicts, choose another name and retry. **Discard…** clears the result so you can retry recognition or choose another image. Locking an encrypted vault clears unsaved OCR results.
 
 ## Encrypted vaults on Linux
 

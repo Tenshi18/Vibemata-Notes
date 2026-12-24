@@ -18,6 +18,7 @@ All vault content is accessed through `vibemata_core::vault::Vault`. UI code nev
   - Reads return a `NoteVersion` (a content hash).
   - Writes must state the version they expect. On a mismatch, the write returns `Conflict` and the file is not touched.
   - Creating a note requires that it does not exist yet.
+- **Reviewed image imports:** create a new note and optional sibling attachment in an existing folder. Refuse conflicts at either destination. Plain vaults stage both files in the destination folder and publish each without replacement. Encrypted vaults create independent attachment and note objects under the store lock. Publish the attachment first and attempt to remove the new attachment if note creation fails. Each file is atomic independently. A crash between writes can leave an unlinked attachment.
 - **Strict UTF-8:** non-UTF-8 files are refused, not lossily converted. A lossy conversion would corrupt the file on save. The byte-order mark and line endings are preserved.
 - **Encryption-ready:** the `Vault` API will gain a storage-backend abstraction (plaintext or encrypted) without any change to callers. ADR-0012 defines the encrypted backend.
 

@@ -23,8 +23,10 @@ use crate::crypto::{Argon2Settings, CryptoError, ENCRYPTION_FORMAT, KeyFile, Loc
 mod copies;
 mod encrypted;
 mod export;
+mod import;
 
 pub use export::ExportReport;
+pub use import::ocr_source_name;
 
 pub use copies::PlaintextCopies;
 pub(crate) use encrypted::{EncryptedStore, OBJECTS as OBJECTS_DIR};
