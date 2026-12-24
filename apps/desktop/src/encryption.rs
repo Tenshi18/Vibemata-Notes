@@ -107,6 +107,22 @@ impl Ui {
             let enabled = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
             action.set_state(&(!enabled).to_variant());
         });
+        self.track_activity(&self.window);
+        let ui = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(5, move || {
+            let Some(ui) = ui.upgrade() else { return glib::ControlFlow::Break };
+            let s = &ui.security;
+            if s.lock.is_enabled()
+                && s.idle.state().and_then(|v| v.get::<bool>()) == Some(true)
+                && s.activity.get().elapsed() >= Duration::from_secs(300)
+            {
+                ui.lock_vault();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pub(super) fn track_activity(self: &Rc<Self>, window: &impl IsA<gtk::Widget>) {
         let events = gtk::EventControllerLegacy::new();
         events.set_propagation_phase(gtk::PropagationPhase::Capture);
         let ui = Rc::downgrade(self);
@@ -124,19 +140,7 @@ impl Ui {
             }
             glib::Propagation::Proceed
         });
-        self.window.add_controller(events);
-        let ui = Rc::downgrade(self);
-        glib::timeout_add_seconds_local(5, move || {
-            let Some(ui) = ui.upgrade() else { return glib::ControlFlow::Break };
-            let s = &ui.security;
-            if s.lock.is_enabled()
-                && s.idle.state().and_then(|v| v.get::<bool>()) == Some(true)
-                && s.activity.get().elapsed() >= Duration::from_secs(300)
-            {
-                ui.lock_vault();
-            }
-            glib::ControlFlow::Continue
-        });
+        window.add_controller(events);
     }
 
     pub(super) fn has_locked_drafts(&self) -> bool {

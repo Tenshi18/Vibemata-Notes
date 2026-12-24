@@ -67,7 +67,12 @@ pub struct Highlighter {
     task_font: gtk::TextTag,
     editor: gtk::TextView,
     overlays: Overlays,
-    live: Cell<bool>,
+    pub source_image: adw::Banner,
+    grid_anchor: gtk::TextTag,
+    grid_header: gtk::TextTag,
+    grid_footer: gtk::TextTag,
+    grid_hidden: gtk::TextTag,
+    live: std::rc::Rc<Cell<bool>>,
     /// All concealable syntax from the last parse, in character offsets.
     concealed: RefCell<Vec<Concealed>>,
     /// Which entries of `concealed` are currently shown as source; empty after a
@@ -84,6 +89,8 @@ struct Concealed {
 }
 
 enum Conceal {
+    Table(std::rc::Rc<crate::table_preview::Row>),
+    Separator,
     /// Markup: made invisible.
     Hide,
     CodeHeader,
@@ -248,6 +255,21 @@ impl Highlighter {
             .scale(0.75)
             .build();
 
+        // Retain one tiny glyph per row to anchor the overlay and reserve
+        // vertical space. All other characters remain in the source buffer.
+        let grid_anchor = gtk::TextTag::builder()
+            .invisible(false)
+            .pixels_above_lines(17)
+            .pixels_below_lines(17)
+            .scale(0.01)
+            .build();
+        let grid_header = gtk::TextTag::builder()
+            .pixels_above_lines(17 + crate::table_preview::TOP)
+            .build();
+        let grid_footer = gtk::TextTag::builder()
+            .pixels_below_lines(17 + crate::table_preview::FOOTER)
+            .build();
+        let grid_hidden = gtk::TextTag::builder().invisible(true).build();
         let tag_table = buffer.tag_table();
         for tag in [&block_quote, &table, &code_block, &front_matter, &html]
             .into_iter()
@@ -277,11 +299,16 @@ impl Highlighter {
                 &ghost,
                 &squeeze,
                 &task_font,
+                &grid_hidden,
+                &grid_anchor,
+                &grid_header,
+                &grid_footer,
             ])
         {
             tag_table.add(tag);
         }
 
+        let live = std::rc::Rc::new(Cell::new(live));
         let highlighter = Self {
             headings,
             strong,
@@ -314,9 +341,19 @@ impl Highlighter {
             ghost,
             squeeze,
             task_font,
-            overlays: Overlays::new(editor),
+            overlays: Overlays::new(editor, live.clone()),
+            grid_hidden,
+            grid_anchor,
+            grid_header,
+            grid_footer,
+            source_image: adw::Banner::builder()
+                .title("")
+                .use_markup(false)
+                .button_label("View Image")
+                .revealed(false)
+                .build(),
             editor: editor.clone(),
-            live: Cell::new(live),
+            live,
             concealed: RefCell::default(),
             shown: RefCell::default(),
         };
@@ -328,6 +365,7 @@ impl Highlighter {
     pub fn set_dark(&self, dark: bool) {
         let palette = Palette::new(dark);
         self.ghost.set_foreground_rgba(Some(&palette.background));
+        self.grid_anchor.set_foreground_rgba(Some(&palette.background));
         // The theme's own colour is only known once its style sheet has been
         // reloaded for the new style, which happens after this notification.
         let (editor, ghost) = (self.editor.clone(), self.ghost.clone());
@@ -424,6 +462,10 @@ impl Highlighter {
         self.overlays.invalidate_positions();
     }
 
+    pub fn watch_selection(&self, buffer: &gtk::TextBuffer) {
+        self.overlays.watch_selection(buffer);
+    }
+
     /// A check for whether all checkbox and bullet moves have been carried out.
     pub fn overlays_settled_probe(&self) -> impl Fn() -> bool + 'static {
         self.overlays.settled_probe()
@@ -466,7 +508,8 @@ impl Highlighter {
         let shown: Vec<bool> = concealed
             .iter()
             .map(|c| match c.kind {
-                Conceal::Quote => !live,
+                // Selection must not replace the grid under a drag or a cell editor.
+                Conceal::Quote | Conceal::Table(_) | Conceal::Separator => !live,
                 _ => !live || (c.element.start <= to && c.element.end >= from),
             })
             .collect();
@@ -479,6 +522,20 @@ impl Highlighter {
             }
         };
         let set_concealed = |c: &Concealed, conceal: bool| match &c.kind {
+            Conceal::Table(row) => {
+                let first = c.range.start + 1;
+                set_tag(&self.grid_anchor, &(c.range.start..first), conceal);
+                if row.header {
+                    set_tag(&self.grid_header, &(c.range.start..first), conceal);
+                }
+                if row.last {
+                    set_tag(&self.grid_footer, &(c.range.start..first), conceal);
+                }
+                if first < c.range.end {
+                    set_tag(&self.grid_hidden, &(first..c.range.end), conceal);
+                }
+            }
+            Conceal::Separator => set_tag(&self.grid_hidden, &c.range, conceal),
             Conceal::Hide => set_tag(&self.hidden, &c.range, conceal),
             Conceal::CodeHeader => set_tag(&self.code_label, &c.range, conceal),
             Conceal::Quote => {}
@@ -491,7 +548,7 @@ impl Highlighter {
         };
         if force || previous.len() != shown.len() {
             let (start, end) = buffer.bounds();
-            for tag in [&self.hidden, &self.ghost, &self.squeeze, &self.task_font, &self.code_label] {
+            for tag in [&self.hidden, &self.ghost, &self.squeeze, &self.task_font, &self.code_label, &self.grid_hidden, &self.grid_anchor, &self.grid_header, &self.grid_footer] {
                 buffer.remove_tag(tag, &start, &end);
             }
             for (c, _) in concealed.iter().zip(&shown).filter(|(_, shown)| !**shown) {
@@ -517,7 +574,8 @@ impl Highlighter {
                 Conceal::Bullet => Some(Overlay::Bullet { marker: c.range.clone() }),
                 Conceal::Quote => Some(Overlay::Quote(c.range.clone())),
                 Conceal::Rule => Some(Overlay::Rule(c.range.clone())),
-                Conceal::Hide | Conceal::CodeHeader => None,
+                Conceal::Table(row) => Some(Overlay::Table(std::rc::Rc::clone(row))),
+                Conceal::Hide | Conceal::CodeHeader | Conceal::Separator => None,
             })
             .collect();
         self.concealed.replace(concealed);
@@ -531,10 +589,15 @@ impl Highlighter {
     /// syntax. Changes tags only, never text, so it does not emit `changed` or touch
     /// undo.
     pub fn apply(&self, buffer: &gtk::TextBuffer) {
-        self.overlays.invalidate_positions();
+        self.overlays.invalidate_layout();
         let (start, end) = buffer.bounds();
         let text = buffer.text(&start, &end, true);
-        let spans = crate::profile::time("  parse", || markdown::highlight(&text));
+        let (spans, tables) = crate::profile::time("  parse", || markdown::highlight_with_tables(&text));
+        let source = spans.iter().rev().filter(|span| span.style == Style::Link)
+            .find_map(|span| vibemata_core::vault::ocr_source_name(&text[span.range.clone()]));
+        self.source_image.set_title(source.unwrap_or_default());
+        self.source_image.set_revealed(source.is_some());
+        let mut grids = spans.iter().filter(|span| span.style == Style::Table).zip(tables).enumerate();
         crate::profile::time("  remove tags", || {
             for tag in self.all_tags() {
                 buffer.remove_tag(tag, &start, &end);
@@ -560,6 +623,29 @@ impl Highlighter {
             }
             let mut element = span.element;
             let (range, kind) = match style {
+                Style::Table => {
+                    let Some((number, (raw, table))) = grids.next() else { continue };
+                    if !start.starts_line() {
+                        continue;
+                    }
+                    if let Some(grid) = crate::table_preview::grid(&text, raw.range.clone(), span.range.start, number, table) {
+                        let last = grid.rows.last().expect("table header").range.end.max(grid.separator.end - 1);
+                        let element = span.range.start..last;
+                        concealed.push(Concealed {
+                            range: grid.separator,
+                            element: element.clone(),
+                            kind: Conceal::Separator,
+                        });
+                        for row in grid.rows {
+                            concealed.push(Concealed {
+                                range: row.range.clone(),
+                                element: element.clone(),
+                                kind: Conceal::Table(row),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 Style::Markup => (span.range, Conceal::Hide),
                 // Paragraph properties must cover the hidden opening fence too.
                 Style::CodeLabel => (element.start..span.range.end, Conceal::CodeHeader),

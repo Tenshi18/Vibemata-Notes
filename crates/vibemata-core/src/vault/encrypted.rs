@@ -818,6 +818,39 @@ impl EncryptedStore {
         Ok(NoteVersion::of(text.as_bytes()))
     }
 
+    pub(super) fn import_image(
+        &self,
+        note: &NotePath,
+        text: &str,
+        attachment: Option<(PathBuf, &[u8])>,
+    ) -> Result<(), VaultError> {
+        let mut state = self.refresh_and_save()?;
+        let parent = self.existing_folder(&state, &note.folder())?;
+        let name = last_name(note.as_path())?;
+        for path in std::iter::once(note.as_path()).chain(attachment.iter().map(|(path, _)| path.as_path())) {
+            if state.view.by_path.contains_key(path) {
+                return Err(VaultError::Conflict(self.root.join(path)));
+            }
+        }
+        let source = if let Some((path, bytes)) = attachment {
+            Some(self.create_object(&mut state, ObjectKind::Attachment, parent, last_name(&path)?, bytes)?)
+        } else {
+            None
+        };
+        if let Err(err) = self.create_object(&mut state, ObjectKind::Note, parent, name, text.as_bytes()) {
+            if let Some(id) = source {
+                let key = id.file_name();
+                let file = self.root.join(id.relative_path());
+                if stamp_of(&file)? == state.entries[&key].stamp {
+                    fs::remove_file(&file).map_err(|e| io_error(&file, e))?;
+                    state.forget(&key);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Writes a new object with a new random ID.
     fn create_object(
         &self,
@@ -1163,6 +1196,23 @@ mod tests {
         let bytes = all_bytes(dir.path());
         for secret in ["Biopsy", "Health", "Benign", "Empty"] {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()), "{secret} is visible on disk");
+        }
+    }
+
+    #[test]
+    fn reviewed_image_and_source_reopen_encrypted() {
+        let dir = TempDir::new();
+        let vault = new_vault(&dir);
+        let image = crate::ai::OcrImage::from_bytes(b"GIF89aprivate-photo".to_vec()).unwrap();
+        let folder = FolderPath::root();
+        let path = vault.import_image(&folder, "Private", "corrected words", "", Some(&image)).unwrap();
+        let vault = reopen(&dir);
+        assert!(vault.read_note(&path).unwrap().text.contains("![Source image](<Private.source.gif>)"));
+        assert_eq!(vault.read_ocr_source(&path, "Private.source.gif").unwrap().bytes(), image.bytes());
+        assert!(matches!(vault.import_image(&folder, "Private", "replace", "", Some(&image)), Err(VaultError::Conflict(_))));
+        let bytes = all_bytes(dir.path());
+        for secret in ["Private", "corrected words", "private-photo"] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
         }
     }
 
