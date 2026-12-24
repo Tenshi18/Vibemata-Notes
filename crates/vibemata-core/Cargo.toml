@@ -12,6 +12,9 @@ publish.workspace = true
 fuzzing = []
 
 [dependencies]
+# The single egress gate (ADR-0004). Proxies are configured explicitly.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+serde_json = "1"
 # Encryption (ADR-0012): pure-Rust RustCrypto crates only.
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }

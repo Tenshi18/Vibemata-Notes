@@ -110,7 +110,7 @@ pub(crate) fn cache_dir(vault_root: &Path) -> Option<PathBuf> {
 
 /// `$<variable>/vibemata`, or `~/<fallback>/vibemata`. The XDG spec says
 /// relative values must be ignored.
-fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+pub(crate) fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
     let base = std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
