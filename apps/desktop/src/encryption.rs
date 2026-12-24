@@ -150,6 +150,7 @@ impl Ui {
         if let Some(active) = s.exporting.take() {
             active.store(false, Ordering::Release);
         }
+        self.close_ocr();
         s.next_generation();
         let dialogs = self.window.dialogs();
         for index in (0..dialogs.n_items()).rev() {
