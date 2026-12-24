@@ -380,7 +380,6 @@ fn build_window(app: &adw::Application) {
         let ui = Rc::clone(&ui);
         move |action, _| {
             let source = !action.state().and_then(|state| state.get::<bool>()).unwrap_or(false);
-            action.set_state(&source.to_variant());
             ui.set_source_mode(source);
         }
     });
@@ -771,8 +770,6 @@ impl Ui {
     fn set_source_mode(self: &Rc<Self>, source: bool) {
         self.source_action.set_state(&source.to_variant());
         self.highlighter.set_live(&self.buffer(), !source);
-        self.editor
-            .scroll_to_mark(&self.buffer().get_insert(), 0.0, false, 0.0, 0.0);
         if let Some(workspace) = self.persistence.borrow_mut().workspace_mut() {
             workspace.source_mode = source;
         }
@@ -1692,6 +1689,7 @@ mod list_buffer_tests {
 
     // Run on the same GTK thread as the buffer assertions above.
     fn mixed_list_layout(editor: &gtk::TextView, buffer: &gtk::TextBuffer) {
+        editor.set_wrap_mode(gtk::WrapMode::WordChar);
         let scroll = gtk::ScrolledWindow::builder().child(editor).build();
         let window = gtk::Window::builder().default_width(640).default_height(480).child(&scroll).build();
         let highlighter = Highlighter::new(editor, false, true);
@@ -1748,15 +1746,59 @@ mod list_buffer_tests {
             highlighter.invalidate_positions();
             highlighter.apply(buffer);
         }
-        let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !settled() && std::time::Instant::now() < deadline {
-            if !context.iteration(false) {
-                std::thread::sleep(Duration::from_millis(5));
+        let wait_for_layout = || {
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !settled() && std::time::Instant::now() < deadline {
+                if !context.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-        }
-        window.close();
-        assert!(settled());
+            assert!(settled());
+        };
+        wait_for_layout();
         assert!(buffer_text(buffer).ends_with("- 📝\n- next"));
+
+        // Exercise both settled transitions and a new switch before the
+        // previous frame callback runs. Do not edit between mode changes.
+        let note = format!("{}\n{}", markdown.repeat(8), "==пример== **📝** ".repeat(30));
+        buffer.set_text(&note);
+        buffer.select_range(&buffer.end_iter(), &buffer.iter_at_offset(buffer.char_count() - 3));
+        highlighter.apply(buffer);
+        wait_for_layout();
+        let marks = || (buffer.cursor_position(), buffer.iter_at_mark(&buffer.selection_bound()).offset());
+        let expected = (buffer.char_count(), buffer.char_count() - 3);
+        assert_eq!(marks(), expected, "initial preview");
+        // Capture the first unexpected movement at its origin, before the
+        // frame loop returns and the GTK call stack is lost.
+        let traced = std::cell::Cell::new(false);
+        let handler = buffer.connect_cursor_position_notify(move |buffer| {
+            let actual = buffer.cursor_position();
+            if actual != expected.0 && !traced.replace(true) {
+                eprintln!("Cursor moved to {actual}\n{}", std::backtrace::Backtrace::force_capture());
+            }
+        });
+        let modified = buffer.is_modified();
+        for width in [340, 620, 420] {
+            window.set_default_size(width, 360);
+            highlighter.set_live(buffer, false);
+            assert!(!settled(), "the cursor scroll should wait for layout");
+            wait_for_layout();
+            assert_eq!(visible().as_str(), note.as_str());
+            assert_eq!(marks(), expected, "settled Source at width {width}");
+            highlighter.update_hidden(buffer, false);
+            assert!(settled(), "Source should not schedule preview work");
+            for live in [true, false, true] {
+                highlighter.set_live(buffer, live);
+                assert_eq!(marks(), expected, "before layout at width {width}, live={live}");
+            }
+            wait_for_layout();
+            assert_eq!(buffer_text(buffer), note);
+            assert_eq!(marks(), expected, "settled preview at width {width}");
+            assert!(visible().starts_with("important and inline\n"));
+            assert_eq!(buffer.is_modified(), modified);
+        }
+        buffer.disconnect(handler);
+        window.close();
     }
 }

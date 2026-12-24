@@ -81,7 +81,8 @@ struct Shared {
     bullet_markers: RefCell<Vec<Range<i32>>>,
     /// The task marker of each shown checkbox, in pool order.
     shown_markers: RefCell<Vec<Range<i32>>>,
-    reposition_pending: Cell<bool>,
+    pending: RefCell<Option<gtk::TickCallbackId>>,
+    scroll_after_layout: Cell<bool>,
 }
 
 impl Overlays {
@@ -102,7 +103,8 @@ impl Overlays {
             tasks: RefCell::default(),
             bullet_markers: RefCell::default(),
             shown_markers: RefCell::default(),
-            reposition_pending: Cell::new(false),
+            pending: RefCell::default(),
+            scroll_after_layout: Cell::new(false),
         });
         // A resize can change rule widths without changing the note height.
         if let Some(adjustment) = editor.hadjustment() {
@@ -159,18 +161,45 @@ impl Overlays {
     /// A check, usable later, for whether no move of the widgets is pending.
     pub fn settled_probe(&self) -> impl Fn() -> bool + 'static {
         let shared = Rc::clone(&self.shared);
-        move || !shared.reposition_pending.get()
+        move || shared.pending.borrow().is_none()
     }
 
     pub fn invalidate_positions(&self) {
+        self.shared.cancel_pending();
+        self.shared.scroll_after_layout.set(false);
         self.shared.tasks.borrow_mut().clear();
         self.shared.bullet_markers.borrow_mut().clear();
         self.shared.decorations.borrow_mut().clear();
         self.shared.shown_markers.borrow_mut().clear();
     }
 
+    pub fn clear(&self) {
+        self.invalidate_positions();
+        let checkboxes = self.shared.checkboxes.borrow().clone();
+        let bullets = self.shared.bullets.borrow().clone();
+        let bars = self.shared.bars.borrow().clone();
+        for checkbox in checkboxes {
+            checkbox.set_visible(false);
+        }
+        for bullet in bullets {
+            bullet.set_visible(false);
+        }
+        for bar in bars {
+            bar.set_visible(false);
+        }
+    }
+
+    pub fn scroll_after_layout(&self) {
+        self.shared.scroll_after_layout.set(true);
+        Shared::schedule_reposition(&self.shared);
+    }
+
     /// Shows exactly `overlays` (those in the window), reusing pooled widgets.
     pub fn set(&self, overlays: &[Overlay]) {
+        if overlays.is_empty() {
+            self.clear();
+            return;
+        }
         let mut tasks = Vec::new();
         let mut bullet_markers = Vec::new();
         let mut decorations = Vec::new();
@@ -245,23 +274,44 @@ impl Shared {
         })
     }
 
+    fn cancel_pending(&self) {
+        let pending = self.pending.take();
+        if let Some(id) = pending {
+            id.remove();
+        }
+    }
+
+    fn has_overlays(&self) -> bool {
+        !self.tasks.borrow().is_empty()
+            || !self.bullet_markers.borrow().is_empty()
+            || !self.decorations.borrow().is_empty()
+    }
+
     fn schedule_reposition(shared: &Rc<Self>) {
-        if shared.reposition_pending.replace(true) {
+        if shared.pending.borrow().is_some()
+            || (!shared.scroll_after_layout.get() && !shared.has_overlays())
+        {
             return;
         }
-        let shared = Rc::clone(shared);
+        let weak = Rc::downgrade(shared);
         // `add_tick_callback` takes an `Fn` closure, so count in a `Cell`.
         let ticks = Cell::new(0u8);
-        let editor = shared.editor.clone();
-        let _ = editor.add_tick_callback(move |_, _| {
+        let id = shared.editor.add_tick_callback(move |editor, _| {
             ticks.set(ticks.get() + 1);
             if ticks.get() < 2 {
                 return glib::ControlFlow::Continue;
             }
-            shared.reposition_pending.set(false);
-            shared.reposition();
+            let Some(shared) = weak.upgrade() else { return glib::ControlFlow::Break };
+            shared.pending.take();
+            if shared.scroll_after_layout.take() {
+                editor.scroll_mark_onscreen(&editor.buffer().get_insert());
+            }
+            if shared.has_overlays() {
+                shared.reposition();
+            }
             glib::ControlFlow::Break
         });
+        shared.pending.replace(Some(id));
     }
 
     /// Whether the view has its size yet. Before that (at startup), positions are
