@@ -9,6 +9,7 @@
 //! The last vault, open note, positions, mode and window size are restored on
 //! the next launch (ADR-0008).
 
+mod ai;
 mod conflict;
 mod encryption;
 mod highlight;
@@ -338,6 +339,7 @@ fn build_window(app: &adw::Application) {
 
     ui.setup_security(app);
     ui.setup_layout(app);
+    ui.setup_ai();
     save_action.connect_activate({
         let ui = Rc::clone(&ui);
         move |_, _| {

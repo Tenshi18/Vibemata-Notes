@@ -1,6 +1,6 @@
 # ADR-0004: A single network egress gate
 
-- Status: Accepted (design). No network code exists yet.
+- Status: Accepted. Implemented for explicit model discovery on desktop.
 - Date: 2026-12-11
 
 ## Context
@@ -37,3 +37,15 @@ These rules can only be enforced if there is a single path out of the app.
 
 - Network behaviour can be audited in one place, and network-off mode is enforced by construction.
 - Third-party SDKs that manage their own HTTP cannot be used directly.
+
+## Desktop AI settings and discovery
+
+Chat and Document OCR start disabled. Each inherits the main provider by default, including its endpoint, model, authentication and transport options. Disabling inheritance restores that feature's separate profile. No feature silently falls back to another profile. The configured API base is the entire allowlist for that feature. It includes the path prefix, which lets a reverse proxy serve multiple APIs.
+
+The only operation in this stage is an explicit test against the selected feature's effective base URL. It uses the switches and fields currently displayed in the dialog. Saving, opening a vault and launching the app make no request. The core appends `/models`, refuses redirects and caps the response at 2 MiB. A returned ID is used only after the user picks it. Manual entry remains available for servers without discovery.
+
+The core uses a fresh blocking reqwest client on a worker thread. In private mode every resolved address must be allowed and the client uses that checked address set. Environment proxies are disabled. An explicit proxy applies unless the user enables bypass on the endpoint. Private mode checks the proxy too and requires a literal destination IP when proxying because a remote proxy controls its own DNS. An optional base64 DER CA certificate replaces system trust roots for that connection. HTTP consent is bound to the exact API base.
+
+The desktop stores a random reference in per-device settings and binds each Secret Service key to a digest of its endpoint. A blank key with no saved credential skips Secret Service and omits the authorization header. Changing the endpoint clears credential reuse and HTTP approval. New credentials are written before the atomic settings update. Replaced credentials are retired after the update succeeds.
+
+The session record keeps up to 30 attempts. Byte counts cover the request and response payloads read by the client, excluding headers and transport overhead. Server error bodies are never displayed or recorded.

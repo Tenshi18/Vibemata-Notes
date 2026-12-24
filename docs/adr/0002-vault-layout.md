@@ -13,6 +13,7 @@ Vaults are ordinary Markdown folders that users also edit with other apps (Obsid
 2. **`.vibemata/` in the vault root holds only small, portable vault settings** (format version, link style, attachment folder) and is safe to sync. It is created only when the user changes a vault setting. **Opening a vault never modifies it.**
 3. **Per-device state lives outside the vault:**
    - Linux:
+     - AI providers and network policy go in `$XDG_CONFIG_HOME/vibemata/ai.toml`, defaulting to `~/.config/vibemata/ai.toml`. API keys live in Secret Service (ADR-0004).
      - Rebuildable caches (search index, link graph, embeddings) go in `$XDG_CACHE_HOME/vibemata/<vault-key>/`.
      - Data that cannot be rebuilt (chat history) goes in `$XDG_DATA_HOME/vibemata/<vault-key>/`.
      - Workspace and window state go in `$XDG_STATE_HOME/vibemata/` (ADR-0008).

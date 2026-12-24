@@ -3,6 +3,7 @@
 A privacy-first, local-first personal knowledge management app for Linux (GTK 4/libadwaita) and Android (Jetpack Compose). It works on a shared Rust core and keeps notes as plain Markdown files.
 
 - Requirements: [pkm-requirements.md](pkm-requirements.md)
+- [AI settings, OCR and chat roadmap](docs/ai-roadmap.md)
 - Architecture decisions: [docs/adr/](docs/adr/)
 - Vault format: [docs/vault-format.md](docs/vault-format.md)
 
@@ -33,6 +34,17 @@ Use the vault name in the header to open another folder, return to a recent vaul
 Drag a note or folder onto a folder to move it. Pause over a collapsed folder to expand it. The sidebar previews the destination before you drop. Dropping on a note uses its parent folder, and dropping on empty space moves the item to the vault root. You can also use **Move to…** from the context menu.
 
 Use the arrows beside Save to undo (**Ctrl+Z**) or redo (**Ctrl+Shift+Z** or **Ctrl+Y**) editor changes. In narrow windows, these actions are in the workspace menu. Each unsaved note retains its own history while you switch notes.
+
+## AI and model settings
+
+Open **Workspace Menu → AI & Models**. Network access, Chat and Document OCR start off. This stage provides configuration and model discovery. Document import and chat are still in development.
+
+1. Enable network access and enter your OpenAI-compatible API base under **Main model**, including the API prefix such as `https://basalt.example/v1`. Use the address reachable from the device running Notes.
+2. Leave the key blank for a server without authentication. Saving a key requires a Linux Secret Service provider. To remove an existing key, disable **Use saved API key**, leave the replacement field blank and save.
+3. Enable **Document OCR** or **Chat**. Both share the main settings by default. Turn off **Use main model** for a separate provider.
+4. Enter a model ID manually or click **Test & List Models**, choose an ID and click **Use Model**. Tests use the current form, including unsaved changes. Only the model list is requested. Click **Save** to keep your choices.
+
+Private mode includes loopback, LAN and Tailscale addresses. Approve plain HTTP separately for each endpoint if needed. A configured proxy is used unless you explicitly select bypass for a provider. You can review recent attempts under **Connection history**.
 
 ## Encrypted vaults on Linux
 
