@@ -1,5 +1,6 @@
 //! Per-device AI preferences. Opening the dialog never contacts a server or
 //! unlocks the keyring. Discovery uses only the explicitly selected feature.
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,23 +17,52 @@ use crate::{Ui, keyring, workspace};
 
 type Secret = Zeroizing<String>;
 
+#[derive(Default)]
+pub(super) struct Ai {
+    pub gate: Arc<Gate>,
+    pub ocr: RefCell<Option<Rc<crate::ocr::OcrWindow>>>,
+}
+
+pub(super) fn config_path() -> Option<PathBuf> {
+    workspace::xdg_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("ai.toml"))
+}
+
 impl Ui {
     pub(super) fn setup_ai(self: &Rc<Self>) {
-        let action = gio::SimpleAction::new("ai-settings", None);
-        let gate = Arc::new(Gate::default());
+        let settings_action = gio::SimpleAction::new("ai-settings", None);
         let weak = Rc::downgrade(self);
-        action.connect_activate(move |_, _| {
+        settings_action.connect_activate(move |_, _| {
             let Some(ui) = weak.upgrade() else { return };
-            let Some(path) = workspace::xdg_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("ai.toml")) else {
-                ui.toast("No configuration directory available.");
-                return;
-            };
-            match state::load::<Settings>(&path) {
-                Ok(settings) => Form::present(&ui, path, settings.unwrap_or_default(), gate.clone()),
-                Err(_) => ui.toast("Cannot read ai.toml. Network access is disabled."),
-            }
+            ui.open_ai_settings(&ui.window);
         });
-        self.window.add_action(&action);
+        self.window.add_action(&settings_action);
+
+        let ocr_action = gio::SimpleAction::new("image-ocr", None);
+        let weak = Rc::downgrade(self);
+        ocr_action.connect_activate(move |_, _| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.open_ocr();
+        });
+        self.window.add_action(&ocr_action);
+    }
+
+    pub(super) fn open_ai_settings(self: &Rc<Self>, parent: &impl IsA<gtk::Widget>) {
+        let Some(path) = config_path() else {
+            self.toast("No configuration directory available.");
+            return;
+        };
+        match state::load::<Settings>(&path) {
+            Ok(settings) => {
+                let weak = Rc::downgrade(self);
+                let on_saved: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.refresh_ocr_settings();
+                    }
+                });
+                Form::present(parent, path, settings.unwrap_or_default(), Arc::clone(&self.ai.gate), on_saved);
+            }
+            Err(_) => self.toast("Cannot read ai.toml. Network access is disabled."),
+        }
     }
 }
 
@@ -162,6 +192,7 @@ struct Form {
     path: PathBuf,
     saved: Settings,
     gate: Arc<Gate>,
+    on_saved: Rc<dyn Fn()>,
     network: adw::SwitchRow,
     private: adw::SwitchRow,
     link_local: adw::SwitchRow,
@@ -174,7 +205,13 @@ struct Form {
 }
 
 impl Form {
-    fn present(ui: &Ui, path: PathBuf, saved: Settings, gate: Arc<Gate>) {
+    fn present(
+        parent: &impl IsA<gtk::Widget>,
+        path: PathBuf,
+        saved: Settings,
+        gate: Arc<Gate>,
+        on_saved: Rc<dyn Fn()>,
+    ) {
         let page = adw::PreferencesPage::new();
         let connections = adw::PreferencesGroup::builder()
             .title("Network access")
@@ -236,6 +273,7 @@ impl Form {
             path,
             saved,
             gate,
+            on_saved,
             network,
             private,
             link_local,
@@ -271,7 +309,7 @@ impl Form {
             button.connect_clicked(move |_| form.test(feature));
         }
         save.connect_clicked(move |_| form.save());
-        dialog.present(Some(&ui.window));
+        dialog.present(Some(parent));
     }
 
     fn settings(&self) -> Settings {
@@ -433,6 +471,7 @@ impl Form {
             match result {
                 Err(reason) => form.error(reason),
                 Ok(clean) => {
+                    (form.on_saved)();
                     if let Some(dialog) = form.dialog.upgrade() {
                         if !clean {
                             let alert = adw::AlertDialog::builder().heading("Settings saved")

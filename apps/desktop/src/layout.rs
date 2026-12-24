@@ -158,8 +158,11 @@ impl Layout {
         wide_menu.append_section(None, note_menu);
         let view = gio::Menu::new();
         view.append(Some("Show Sidebar"), Some("win.sidebar"));
-        view.append(Some("AI & Models…"), Some("win.ai-settings"));
         wide_menu.append_section(None, &view);
+        let ai = gio::Menu::new();
+        ai.append(Some("Image OCR…"), Some("win.image-ocr"));
+        ai.append(Some("AI & Models…"), Some("win.ai-settings"));
+        wide_menu.append_section(None, &ai);
         let compact_menu = gio::Menu::new();
         compact_menu.append_submenu(Some("Vault"), vault_menu);
         compact_menu.append(Some("Go to Note…"), Some("win.go-to-note"));

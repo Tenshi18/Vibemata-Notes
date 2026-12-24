@@ -1,6 +1,6 @@
 # ADR-0004: A single network egress gate
 
-- Status: Accepted. Implemented for explicit model discovery on desktop.
+- Status: Accepted. Implemented for explicit model discovery and single-image OCR on desktop.
 - Date: 2026-12-11
 
 ## Context
@@ -49,3 +49,11 @@ The core uses a fresh blocking reqwest client on a worker thread. In private mod
 The desktop stores a random reference in per-device settings and binds each Secret Service key to a digest of its endpoint. A blank key with no saved credential skips Secret Service and omits the authorization header. Changing the endpoint clears credential reuse and HTTP approval. New credentials are written before the atomic settings update. Replaced credentials are retired after the update succeeds.
 
 The session record keeps up to 30 attempts. Byte counts cover the request and response payloads read by the client, excluding headers and transport overhead. Server error bodies are never displayed or recorded.
+
+## Single-image OCR
+
+Single-image OCR sends an explicit `POST` to `{endpoint}/chat/completions` through the same `Gate`, using only the saved Document OCR provider (either inherited from the main model or its separate profile, never falling back). The request uses OpenAI-compatible multimodal chat completions (`stream: false`) with a single user message containing a fixed OCR prompt and a base64 `image_url` data URI for the selected image.
+
+Inputs are validated by magic bytes (PNG, JPEG, WebP or GIF) and capped at 10 MiB before encoding. Responses are capped at 2 MiB with a 180-second request timeout and cooperative cancellation across DNS lookup, request wait and response reading. Non-200 error bodies are inspected at most up to 16 KiB only to classify into audited static error messages (for example, rejecting a text-only model or missing model ID); no server error text is displayed or recorded.
+
+On desktop, AI & Models and the non-modal Image OCR window share one `Gate` so all discovery and OCR attempts appear in the same connection history. Image bytes and recognized Markdown stay in memory, never touch the vault during recognition, and are cleared when the OCR window closes or an encrypted vault locks.

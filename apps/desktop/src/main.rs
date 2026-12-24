@@ -17,6 +17,7 @@ mod indexing;
 mod keyring;
 mod layout;
 mod manage;
+mod ocr;
 mod overlays;
 mod profile;
 mod sidebar;
@@ -121,6 +122,7 @@ struct AppState {
 /// Widgets plus state. Held by signal closures for the lifetime of the single window.
 struct Ui {
     security: encryption::Security,
+    ai: ai::Ai,
     window: adw::ApplicationWindow,
     sidebar: Sidebar,
     editor: gtk::TextView,
@@ -314,6 +316,7 @@ fn build_window(app: &adw::Application) {
 
     let ui = Rc::new(Ui {
         security,
+        ai: ai::Ai::default(),
         window: window.clone(),
         sidebar,
         editor,
@@ -1129,6 +1132,7 @@ impl Ui {
             });
             return glib::Propagation::Stop;
         }
+        self.close_ocr();
         self.record_window();
         self.save_state();
         glib::Propagation::Proceed
