@@ -13,6 +13,9 @@ struct SaveOptions {
 
 pub(super) struct Review {
     options: RefCell<Option<SaveOptions>>,
+    source: gtk::Picture,
+    source_error: gtk::Label,
+    original_size: gtk::ToggleButton,
     pub(super) buffer: gtk::TextBuffer,
     preview: gtk::ToggleButton,
     copy: gtk::Button,
@@ -57,9 +60,54 @@ impl Review {
         let buffer = editor.buffer();
         buffer.set_enable_undo(true);
         let highlighter = Highlighter::new(&editor, adw::StyleManager::default().is_dark(), false);
-        page.append(&scroll);
+        let source = gtk::Picture::builder()
+            .alternative_text("Source image for OCR")
+            .can_shrink(true)
+            .content_fit(gtk::ContentFit::Contain)
+            .build();
+        let image_scroll = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&source)
+            .build();
+        let original_size = gtk::ToggleButton::with_label("Original Size");
+        original_size.set_tooltip_text(Some("Show the image at its original size and scroll to inspect details"));
+        let picture = source.clone();
+        original_size.connect_toggled(move |button| {
+            let original = button.is_active();
+            picture.set_can_shrink(!original);
+            picture.set_content_fit(if original { gtk::ContentFit::ScaleDown } else { gtk::ContentFit::Contain });
+        });
+        let source_error = gtk::Label::new(Some("Source image preview unavailable."));
+        source_error.set_wrap(true);
+        source_error.set_vexpand(true);
+        let image_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        image_header.set_margin_top(8);
+        image_header.set_margin_start(12);
+        image_header.set_margin_end(8);
+        image_header.append(&gtk::Label::builder().label("Source image").hexpand(true).xalign(0.0).build());
+        image_header.append(&original_size);
+        let image_panel = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .css_classes(["card"])
+            .build();
+        image_panel.append(&image_header);
+        image_panel.append(&source_error);
+        image_panel.append(&image_scroll);
+        let split = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&scroll)
+            .end_child(&image_panel)
+            .wide_handle(true)
+            .position(550)
+            .build();
+        page.append(&split);
         Self {
             options: RefCell::default(),
+            source,
+            source_error,
+            original_size,
             buffer,
             preview,
             copy,
@@ -70,6 +118,13 @@ impl Review {
         }
     }
 
+    pub(super) fn set_source(&self, image: Option<&gdk::Paintable>) {
+        self.original_size.set_active(false);
+        self.original_size.set_sensitive(image.is_some());
+        self.source_error.set_visible(image.is_none());
+        self.source.set_paintable(image);
+    }
+
     fn text(&self) -> glib::GString {
         let (start, end) = self.buffer.bounds();
         self.buffer.text(&start, &end, true)
@@ -77,6 +132,7 @@ impl Review {
 
     pub(super) fn clear(&self) {
         let _ = self.options.take();
+        self.set_source(None);
         self.preview.set_active(false);
         self.buffer.set_enable_undo(false);
         self.buffer.set_text("");
