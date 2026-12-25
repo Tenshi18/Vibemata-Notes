@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::{Ui, ai, keyring};
 
+mod input;
 mod review;
 use review::Review;
 
@@ -24,7 +25,9 @@ pub(super) struct OcrWindow {
     toasts: adw::ToastOverlay,
     ui: Weak<Ui>,
     gate: Arc<Gate>,
-    choose_button: gtk::Button,
+    image_actions: gtk::Box,
+    paste_button: gtk::Button,
+    image_task: RefCell<Option<glib::JoinHandle<()>>>,
     recognize_button: gtk::Button,
     cancel_button: gtk::Button,
     destination_card: gtk::Box,
@@ -141,6 +144,8 @@ impl Ui {
 impl OcrWindow {
     fn new(ui: &Rc<Ui>) -> Rc<Self> {
         let choose_button = gtk::Button::with_label("Choose Image…");
+        let paste_button = gtk::Button::with_label("Paste Image");
+        paste_button.set_tooltip_text(Some("Paste an image from the clipboard (Ctrl+V)"));
         let recognize_button = gtk::Button::with_label("Recognize");
         recognize_button.add_css_class("suggested-action");
         recognize_button.set_sensitive(false);
@@ -149,7 +154,6 @@ impl OcrWindow {
         cancel_button.set_visible(false);
 
         let header = adw::HeaderBar::new();
-        header.pack_start(&choose_button);
         header.pack_end(&recognize_button);
         header.pack_end(&cancel_button);
 
@@ -246,7 +250,7 @@ impl OcrWindow {
 
         let empty_page = adw::StatusPage::builder()
             .title("Select an Image")
-            .description("Choose a PNG, JPEG, WebP or GIF image, verify the destination above, then click Recognize.")
+            .description("Choose an image, drop it here or paste with Ctrl+V.\nPNG, JPEG, WebP or GIF · Up to 10 MiB")
             .build();
         stack.add_named(&empty_page, Some("empty"));
 
@@ -331,6 +335,12 @@ impl OcrWindow {
         body.append(&image_card);
         body.append(&stack);
 
+        let image_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        image_actions.set_halign(gtk::Align::Center);
+        image_actions.append(&choose_button);
+        image_actions.append(&paste_button);
+        body.append(&image_actions);
+
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&body));
 
@@ -354,7 +364,9 @@ impl OcrWindow {
             toasts,
             ui: Rc::downgrade(ui),
             gate: Arc::clone(&ui.ai.gate),
-            choose_button: choose_button.clone(),
+            image_actions,
+            paste_button,
+            image_task: RefCell::default(),
             recognize_button: recognize_button.clone(),
             cancel_button: cancel_button.clone(),
             destination_card,
@@ -414,6 +426,7 @@ impl OcrWindow {
                 }
             });
         }
+        ocr.connect_input();
         ocr.connect_review();
         window.connect_close_request({
             let weak = Rc::downgrade(&ocr);
@@ -484,8 +497,8 @@ impl OcrWindow {
         let reviewing = self.reviewing.get();
         self.destination_card.set_visible(!reviewing);
         self.image_card.set_visible(has_image && !reviewing);
-        self.choose_button.set_visible(!reviewing);
-        self.choose_button.set_sensitive(!busy);
+        self.image_actions.set_visible(!reviewing);
+        self.image_actions.set_sensitive(!busy);
         if reviewing {
             self.window.set_title(Some(&format!("Review — {}", self.image_name.text())));
         } else {
@@ -503,7 +516,7 @@ impl OcrWindow {
         }
         let images = gtk::FileFilter::new();
         images.set_name(Some("Images (PNG, JPEG, WebP, GIF)"));
-        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        for mime in input::IMAGE_TYPES {
             images.add_mime_type(mime);
         }
         let all = gtk::FileFilter::new();
@@ -527,73 +540,52 @@ impl OcrWindow {
                 return;
             }
             match result {
-                Ok(file) => match file.path() {
-                    Some(path) => ocr.load_image(path),
-                    None => ocr.show_error("Image Unavailable", "Choose a local image file."),
-                },
+                Ok(file) => ocr.load_image(input::Source::File(file)),
                 Err(err) if err.matches(gtk::DialogError::Dismissed) => {}
                 Err(_) => ocr.show_error("Image Unavailable", "Could not open the file chooser."),
             }
         });
     }
 
-    fn load_image(self: &Rc<Self>, path: std::path::PathBuf) {
-        if self.busy.get() || self.reviewing.get() {
-            return;
-        }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Selected image".into());
-        let load_id = self.image_generation.get().wrapping_add(1);
-        self.image_generation.set(load_id);
-        let ocr = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let loaded = gio::spawn_blocking(move || OcrImage::from_file(&path))
-                .await
-                .unwrap_or(Err("Could not read the selected image."));
-            if ocr.image_generation.get() != load_id || ocr.busy.get() {
-                return;
-            }
-            match loaded {
-                Ok(image) => {
-                    let meta = format!("{} · {} (10 MiB limit)", image.format().label(), format_size(image.len()));
-                    let bytes = glib::Bytes::from(image.bytes());
-                    let texture = gdk::Texture::from_bytes(&bytes).ok();
-                    ocr.selected.replace(Some(Arc::new(image)));
-                    ocr.image_name.set_text(&name);
-                    ocr.image_meta.set_text(&meta);
-                    match texture {
-                        Some(texture) => {
-                            ocr.thumbnail.set_paintable(Some(&texture));
-                            ocr.thumbnail.set_visible(true);
-                        }
-                        None => {
-                            ocr.thumbnail.set_paintable(None::<&gdk::Paintable>);
-                            ocr.thumbnail.set_visible(false);
-                        }
+    fn show_image(&self, loaded: input::Loaded) {
+        match loaded {
+            Ok((name, image)) => {
+                let meta = format!("{} · {} (10 MiB limit)", image.format().label(), format_size(image.len()));
+                let bytes = glib::Bytes::from(image.bytes());
+                let texture = gdk::Texture::from_bytes(&bytes).ok();
+                self.selected.replace(Some(Arc::new(image)));
+                self.image_name.set_text(&name);
+                self.image_meta.set_text(&meta);
+                match texture {
+                    Some(texture) => {
+                        self.thumbnail.set_paintable(Some(&texture));
+                        self.thumbnail.set_visible(true);
                     }
-                    ocr.image_card.set_visible(true);
-                    ocr.truncated_banner.set_revealed(false);
-                    ocr.recognize_button.set_label("Recognize");
-                    ocr.empty_page.set_title("Ready to Recognize");
-                    ocr.empty_page.set_description(Some(
-                        "Verify the destination above, then click Recognize to extract Markdown in memory.",
-                    ));
-                    ocr.stack.set_visible_child_name("empty");
-                    ocr.update_controls();
+                    None => {
+                        self.thumbnail.set_paintable(None::<&gdk::Paintable>);
+                        self.thumbnail.set_visible(false);
+                    }
                 }
-                Err(reason) => {
-                    ocr.selected.replace(None);
-                    ocr.thumbnail.set_paintable(None::<&gdk::Paintable>);
-                    ocr.thumbnail.set_visible(false);
-                    ocr.image_card.set_visible(false);
-                    ocr.truncated_banner.set_revealed(false);
-                    ocr.show_error("Could Not Load Image", reason);
-                    ocr.update_controls();
-                }
+                self.image_card.set_visible(true);
+                self.truncated_banner.set_revealed(false);
+                self.recognize_button.set_label("Recognize");
+                self.empty_page.set_title("Ready to Recognize");
+                self.empty_page.set_description(Some(
+                    "Verify the destination above, then click Recognize to extract Markdown in memory.",
+                ));
+                self.stack.set_visible_child_name("empty");
+                self.update_controls();
             }
-        });
+            Err(reason) => {
+                self.selected.replace(None);
+                self.thumbnail.set_paintable(None::<&gdk::Paintable>);
+                self.thumbnail.set_visible(false);
+                self.image_card.set_visible(false);
+                self.truncated_banner.set_revealed(false);
+                self.show_error("Could Not Load Image", reason);
+                self.update_controls();
+            }
+        }
     }
 
     fn start_recognition(self: &Rc<Self>) {
@@ -666,6 +658,7 @@ impl OcrWindow {
             match result {
                 Ok(output) => {
                     ocr.reviewing.set(true);
+                    ocr.review.set_source(ocr.thumbnail.paintable().as_ref());
                     ocr.review.buffer.set_text(&output.markdown);
                     ocr.truncated_banner.set_revealed(output.truncated);
                     ocr.stack.set_visible_child_name("result");
@@ -701,6 +694,7 @@ impl OcrWindow {
     fn cleanup(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.image_generation.set(self.image_generation.get().wrapping_add(1));
+        self.cancel_image_load();
         if let Some(active) = self.active_cancel.borrow_mut().take() {
             active.store(false, Ordering::Release);
         }
